@@ -1,5 +1,8 @@
 from __future__ import annotations
+import json
 import re
+import subprocess
+import sys
 from collections import Counter
 from dataclasses import dataclass, field
 from itertools import groupby
@@ -64,6 +67,30 @@ def local_sheets(path: Path) -> list[str]:
         book.close()
 
 
+def native_sheet_names(paths: list[Path]) -> dict[Path, list[str]]:
+    if not paths:
+        return {}
+    name = 'excel-scan.exe' if sys.platform == 'win32' else 'excel-scan'
+    if getattr(sys, 'frozen', False):
+        binary = Path(sys._MEIPASS) / name
+    else:
+        binary = Path(__file__).resolve().parent / 'native' / 'target' / 'release' / name
+    try:
+        if not binary.is_file():
+            return {}
+        response = subprocess.run(
+            [str(binary)], input=json.dumps([str(path) for path in paths]).encode('utf-8'),
+            capture_output=True, check=True, creationflags=getattr(subprocess, 'CREATE_NO_WINDOW', 0),
+        )
+        names = json.loads(response.stdout)
+    except (OSError, subprocess.SubprocessError, ValueError):
+        return {}
+    if not isinstance(names, list) or len(names) != len(paths):
+        return {}
+    return {path: titles for path, titles in zip(paths, names)
+            if isinstance(titles, list) and all(isinstance(title, str) for title in titles)}
+
+
 @dataclass
 class Entry:
     path: Path
@@ -83,23 +110,31 @@ def scan(folder: Path, recursive: bool, all_tabs: bool) -> list[Entry]:
     if not folder.is_dir():
         raise ValueError('Thư mục không tồn tại.')
     paths = folder.rglob('*') if recursive else folder.iterdir()
-    result = []
-    for p in sorted((p for p in paths if p.is_file() and not p.name.startswith(('~$', '.~lock.')) and p.suffix.lower() in EXTENSIONS), key=lambda p: natural(str(p.relative_to(folder)))):
-        e = Entry(p)
+    files = (p for p in paths if p.is_file() and not p.name.startswith(('~$', '.~lock.'))
+             and p.suffix.lower() in EXTENSIONS)
+    result = [Entry(p) for p in sorted(files, key=lambda p: natural(str(p.relative_to(folder))))]
+    for entry in result:
         try:
-            e.signature = signature(p)
-            sheets = local_sheets(p)
+            entry.signature = signature(entry.path)
+        except OSError as exc:
+            entry.error = str(exc)
+    native_names = native_sheet_names([entry.path for entry in result if not entry.error])
+    for e in result:
+        if e.error:
+            continue
+        p = e.path
+        try:
+            sheets = native_names.get(p) or local_sheets(p)
+            if signature(p) != e.signature:
+                raise ValueError('File thay đổi trong khi quét. Hãy quét lại.')
             if not sheets:
                 raise ValueError('Không có worksheet hiển thị.')
             if not all_tabs or len(sheets) == 1:
                 e.targets = [(sheets[0], title(p.stem))]
             else:
                 e.targets = [(s, title(f'{p.stem} - {s}')) for s in sheets]
-            if signature(p) != e.signature:
-                raise ValueError('File thay đổi trong khi quét. Hãy quét lại.')
         except Exception as exc:
             e.error = str(exc)
-        result.append(e)
     return result
 
 

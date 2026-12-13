@@ -7,6 +7,9 @@ VENV="$ROOT/.venv-linux"
 PY="$VENV/bin/python"
 SYSTEM_PYTHON="${PYTHON_BIN:-/usr/bin/python3}"
 fail() { printf 'Lỗi: %s\n' "$*" >&2; exit 1; }
+build_native() {
+    cargo build --release --locked --manifest-path "$ROOT/native/Cargo.toml" --target-dir "$ROOT/native/target"
+}
 prepare() (
     command -v "$SYSTEM_PYTHON" >/dev/null || fail 'Thiếu Python hệ thống. Chạy bash CAI_DAT_LINUX.sh.'
     "$SYSTEM_PYTHON" -c 'import sys, tkinter, venv; assert sys.version_info >= (3, 11)' || fail 'Cần Python >= 3.11 có Tk và venv. Chạy bash CAI_DAT_LINUX.sh.'

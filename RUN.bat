@@ -16,6 +16,11 @@ if not exist ".venv\.requirements_ok" (
     if errorlevel 1 goto fail
     type nul > ".venv\.requirements_ok"
 )
+where cargo >nul 2>&1
+if not errorlevel 1 (
+    cargo build --release --locked --manifest-path native\Cargo.toml --target-dir native\target
+    if errorlevel 1 echo Could not build the Rust scanner. Excel scanning can use the Python reader.
+)
 ".venv\Scripts\python.exe" app.py
 if errorlevel 1 goto fail
 exit /b 0

@@ -7,7 +7,6 @@ import pytest
 
 from core import rename_requests, content_requests, signature
 from google_service import GoogleService
-from upload_history import UploadHistory
 from sheet_ops import plan_scan
 
 
@@ -46,20 +45,6 @@ def test_content_preserves_target_id_and_clears_old_tail():
     assert not any(r.get('deleteSheet',{}).get('sheetId')==1 for r in requests)
 
 
-def test_history_is_persistent_and_isolated_and_counts_runs():
-    with tempfile.TemporaryDirectory() as d:
-        path=Path(d)/'history.db'; h=UploadHistory(path)
-        for target in ['a','b']:
-            event=h.add('one','me','File.xlsx',target,'new','Đang xử lý',run_id='same')
-            h.finish(event,'Thành công')
-        h.add('two','me','File.xlsx','a','new','Thành công')
-        h.add('one','me','File.xlsx','a','new','Chưa xác nhận')
-        h=UploadHistory(path)
-        assert h.summaries('one')==({'file.xlsx':1},{'file.xlsx':'Chưa xác nhận'})
-        assert len(h.rows('two'))==1
-        assert h.rows('unknown')==[]
-
-
 def test_default_blocks_partial_duplicate_before_import():
     with tempfile.TemporaryDirectory() as d:
         path=Path(d)/'File.xlsx'; path.write_bytes(b'placeholder')
@@ -88,7 +73,7 @@ def test_scan_marks_unknown_and_missing_text_without_brackets():
 
 @pytest.mark.parametrize('policy', ['new','replace','content'])
 @pytest.mark.parametrize('lost_response', [False,True])
-def test_upload_modes_and_audit_end_to_end(tmp_path, policy, lost_response):
+def test_upload_modes_preserve_write_safety(tmp_path, policy, lost_response):
     path=tmp_path/'5-6.xlsx'; path.write_bytes(b'placeholder')
     entry=SimpleNamespace(path=path,signature=signature(path),error='',status='Đã có',targets=[('Sheet1','5-6')])
     remote={'5-6':props(1,'5-6')}
@@ -126,15 +111,16 @@ def test_upload_modes_and_audit_end_to_end(tmp_path, policy, lost_response):
     service.access=lambda sid: ('Test',remote.copy(),True,'')
     service.metadata=lambda sid: ('Test',{'sheet1':props(9,'Sheet1')} if sid=='temporary' else remote.copy())
     service.write=lambda request:request.execute(num_retries=0)
-    h=UploadHistory(tmp_path/'history.db')
-    result=service.upload('destination',entry,policy,lambda s:None,h,'me')
+    messages = []
+    result=service.upload('destination',entry,policy,messages.append)
     if lost_response:
         assert result[0]==0 and len(result[2])==1
-        assert h.summaries('destination')==({},{'5-6.xlsx':'Chưa xác nhận'})
+        assert 'Kiểm tra tab gid=2' in result[2][0]
+        assert any('Kiểm tra tab gid=2' in message for message in messages)
         assert len(batches)==1
         return
     assert result==(1,0,[])
-    assert h.summaries('destination')==({'5-6.xlsx':1},{'5-6.xlsx':'Thành công'})
+    assert any('✓ Sheet1 → ' in message for message in messages)
     requests=batches[0]
     if policy=='new': assert requests[-1]['updateSheetProperties']['properties']['title']=='5-6 (mới)'
     if policy=='replace': assert requests[0]=={'deleteSheet':{'sheetId':1}}
@@ -150,14 +136,13 @@ def test_upload_modes_and_audit_end_to_end(tmp_path, policy, lost_response):
         }
 
 
-def test_delete_ui_requires_confirmation(tmp_path, monkeypatch):
+def test_delete_ui_requires_confirmation(monkeypatch):
     import tkinter as tk
     from app import App
     try: app=App()
     except tk.TclError as exc: pytest.skip(str(exc))
     try:
         app.withdraw(); app.sid='destination'; app.editable=True
-        app.history=UploadHistory(tmp_path/'history.db')
         app.remote={'a':props(1,'a'),'b':props(2,'b')}; app.render_remote()
         app.remote_tree.selection_set('1')
         launch=Mock(); app.launch=launch

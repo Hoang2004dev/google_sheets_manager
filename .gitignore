@@ -10,3 +10,4 @@ token*.json
 build-linux/
 dist-linux/
 .pytest_cache/
+/native/target/

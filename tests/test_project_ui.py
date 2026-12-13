@@ -5,7 +5,9 @@ import pytest
 import app as mod
 
 
-def test_project_interface(tmp_path):
+def test_app_opens_projects_without_catalog_or_histories(tmp_path):
+    history = tmp_path / 'upload_history.sqlite3'
+    history.write_bytes(b'existing history')
     with patch.multiple(mod,DATA=tmp_path,CONFIG=tmp_path/'config.json',TOKEN=tmp_path/'token.json',LOG=tmp_path/'activity.log'):
         try: a=mod.App()
         except tk.TclError as e: pytest.skip(str(e))
@@ -13,16 +15,11 @@ def test_project_interface(tmp_path):
             sid='abcdefghijklmnopqrstuv'; a.projects[sid]={'name':'Hiệp Hòa','link':'https://docs.google.com/spreadsheets/d/'+sid+'/edit','folder':'Excel'}
             a.refresh_project_combo(); a.activate_project(sid,False)
             assert Path(a.folder.get()).is_dir()
-            a.project.data['catalog']={'versions':['01','02'],'records':[{'base':'1-1','aliases':{'01':'1-1','02':'1-2'},'title':'test','temp':'ABC'}]}
-            a.update_catalog_versions(); a.catalog_target.set('02')
-            a.notebook.select(a.catalog_tab)
-            a.apply_access(sid,('Test',{'1-1':{'sheetId':123,'title':'1-1','index':0,'gridProperties':{'rowCount':100,'columnCount':7}}},True,'OK'))
-            assert a.catalog_tree.get_children()==('g123',)
-            vals=a.catalog_tree.item('g123','values'); assert vals[0]=='1-1' and vals[6]=='1-2' and vals[1]
-            a.project.bind('123','1-1'); a.apply_access(sid,('Test',{'1-2':{'sheetId':123,'title':'1-2','index':0,'gridProperties':{'rowCount':100,'columnCount':7}}},True,'OK'))
-            assert a.catalog_tree.item('g123','values')[1]==vals[1]
-            assert a.project.data['history'][-1]['before']=='1-1'
-            a.update()
+            assert [a.notebook.tab(tab, 'text') for tab in a.notebook.tabs()] == [
+                'Đối chiếu', 'Dự án', 'Nhật ký',
+            ]
+            assert 'history' not in a.tree['columns']
+            assert history.read_bytes() == b'existing history'
         finally: a.destroy()
 
 
@@ -58,6 +55,81 @@ def test_migrates_linux_config_without_moving_excel_files(tmp_path):
             app.destroy()
 
 
+def test_workspace_switches_panes_without_losing_selection_or_sash(tmp_path):
+    from core import Entry
+
+    with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
+                        TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
+        try:
+            app = mod.App()
+        except tk.TclError as exc:
+            pytest.skip(str(exc))
+        try:
+            app.geometry('800x560')
+            app.entries = [Entry(tmp_path/'1-1.xlsx', [('Sheet1', '1-1')], status='Đã có')]
+            app.apply_access('project', ('Dự án', {'1-1': {'sheetId': 5, 'title': '1-1'}}, True, 'OK'))
+            app.render_files()
+            app.tree.selection_set('0')
+            app.remote_tree.selection_set('5')
+            app.update()
+            assert app.files_pane.winfo_ismapped() and app.sheets_pane.winfo_ismapped()
+            app.workspace.sash_place(0, 460, 0)
+            app.update()
+            sash = app.workspace.sash_coord(0)[0]
+            assert app.sheet_names_button.winfo_width() >= app.sheet_names_button.winfo_reqwidth()
+
+            app.choose_workspace_view('files')
+            app.update()
+            assert app.files_pane.winfo_ismapped() and not app.sheets_pane.winfo_ismapped()
+            app.choose_workspace_view('both')
+            app.update()
+            assert abs(app.workspace.sash_coord(0)[0] - sash) <= 1
+
+            app.manage_toggle.invoke()
+            app.mode.set('Áp dụng form mẫu')
+            app.update()
+            assert app.manage_panel.winfo_ismapped() and not app.files_pane.winfo_ismapped()
+            _, top, _, height = app.remote_tree.bbox('5')
+            assert top + height <= app.remote_tree.winfo_height()
+
+            app.manage_toggle.invoke()
+            app.update()
+            assert app.files_pane.winfo_ismapped() and app.sheets_pane.winfo_ismapped()
+            assert app.tree.selection() == ('0',)
+            assert app.remote_tree.selection() == ('5',)
+            assert abs(app.workspace.sash_coord(0)[0] - sash) <= 1
+        finally:
+            app.destroy()
+
+
+def test_connection_dialog_applies_link_on_connect(tmp_path):
+    from tkinter import ttk
+
+    with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
+                        TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
+        try:
+            app = mod.App()
+        except tk.TclError as exc:
+            pytest.skip(str(exc))
+        try:
+            app.update()
+            app.show_sheet_connection()
+            dialog = next(widget for widget in app.winfo_children() if isinstance(widget, tk.Toplevel))
+            panel, = dialog.winfo_children()
+            entry = next(widget for widget in panel.winfo_children() if isinstance(widget, ttk.Entry))
+            entry.insert(0, 'https://docs.google.com/spreadsheets/d/test-project-123/edit')
+            assert not app.link.get()
+            actions = next(widget for widget in panel.winfo_children() if isinstance(widget, ttk.Frame))
+            connect = next(button for button in actions.winfo_children() if button.cget('text') == 'Kết nối')
+            with patch.object(app, 'check_access') as check_access:
+                connect.invoke()
+            check_access.assert_called_once_with()
+            assert app.link.get() == 'https://docs.google.com/spreadsheets/d/test-project-123/edit'
+            assert not dialog.winfo_exists()
+        finally:
+            app.destroy()
+
+
 def test_sync_keeps_tables_on_identical_response_and_updates_on_rename(tmp_path):
     from unittest.mock import Mock
     from core import Entry
@@ -77,7 +149,6 @@ def test_sync_keeps_tables_on_identical_response_and_updates_on_rename(tmp_path)
             tab = {'sheetId': 5, 'title': '1-1'}
             current = ('Dự án', {'1-1': tab}, True, 'Có quyền chỉnh sửa')
             app.accept_sync(sid, current)
-            guid = app.project.data['bindings']['5']['guid']
             app.remote_tree.selection_set('5')
             assert app.entries[0].status == 'Đã có'
 
@@ -99,16 +170,16 @@ def test_sync_keeps_tables_on_identical_response_and_updates_on_rename(tmp_path)
                     app.accept_sync(sid, renamed)
                     render_tabs.assert_called_once()
                     render_files.assert_called_once()
-                    save.assert_called_once()
+                    save.assert_not_called()
                     assert app.entries[0].status == 'Chưa có'
                     assert app.remote_tree.selection() == ('5',)
                     assert app.remote_tree.set('5', 'name') == '1-2'
-                    assert app.project.data['bindings']['5']['guid'] == guid
         finally:
             app.destroy()
 
 
-def test_remote_search_leaves_histories_until_opened(tmp_path):
+def test_list_all_sheet_names_uses_fresh_metadata_and_both_output_formats(tmp_path):
+    from types import SimpleNamespace
     from unittest.mock import Mock
 
     with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
@@ -119,27 +190,49 @@ def test_remote_search_leaves_histories_until_opened(tmp_path):
             pytest.skip(str(exc))
         try:
             sid = 'abcdefghijklmnopqrstuv'
-            app.projects[sid] = {'name': 'Dự án', 'link': sid, 'folder': 'Excel'}
-            app.activate_project(sid, refresh=False)
-            app.history.add(sid, 'google', '1-1.xlsx', '1-1', 'skip', 'Thành công')
-            events = Mock(wraps=app.history.rows)
-            with patch.object(app.history, 'rows', events):
-                app.apply_access(sid, ('Dự án', {'1-1': {'sheetId': 5, 'title': '1-1'}}, True, 'OK'))
-                app.remote_query.set('không khớp')
-                app.update()
-                assert app.remote_tree.get_children() == ()
-                assert app.remote_tree.exists('5')
-                events.assert_not_called()
-                assert app.project_history_tree.get_children() == ()
+            app.link.set(sid)
+            titles = [f'1-{i}' for i in range(1, 480)] + ['Hồ sơ ẩn']
+            tabs = {title: dict(sheetId=i, index=i, title=title, hidden=i == 479)
+                    for i, title in reversed(list(enumerate(titles)))}
+            metadata = Mock(return_value=('Trang tính A', tabs))
+            app.service = SimpleNamespace(metadata=metadata)
+            app.geometry('800x560')
+            app.apply_access(sid, ('Trang tính A', {'cũ': {'sheetId': 502, 'title': 'cũ'}}, False, 'Chỉ xem'))
+            app.remote_query.set('không khớp')
+            app.show_workspace('both')
+            app.update_buttons()
+            app.update()
+            assert app.remote_tree.get_children() == ()
+            assert app.remote_tree.exists('502')
+            assert app.sheet_names_button.winfo_ismapped()
+            assert app.sheet_names_button.winfo_width() >= app.sheet_names_button.winfo_reqwidth()
+            assert app.sheet_names_button.instate(['!disabled'])
+            with patch.object(app, 'launch', side_effect=lambda work, done, *_: done(work())):
+                app.sheet_names_button.invoke()
+            metadata.assert_called_once_with(sid)
 
-                app.notebook.select(app.project_history_tab)
-                app.update()
-                assert len(app.project_history_tree.get_children()) == 1
-                events.assert_not_called()
-                app.notebook.select(app.upload_history_tab)
-                app.update()
-                assert len(app.history_tree.get_children()) == 1
-                events.assert_called_once_with(sid)
+            dialog = next(widget for widget in app.winfo_children() if isinstance(widget, tk.Toplevel))
+            frame, = dialog.winfo_children()
+            options, body, actions, _ = frame.winfo_children()
+            preview = next(widget for widget in body.winfo_children() if isinstance(widget, tk.Text))
+            formats = {button.cget('text'): button for button in options.winfo_children()}
+            buttons = {button.cget('text'): button for button in actions.winfo_children()}
+            one_line = ', '.join(titles) + '\nTổng 480 file'
+            per_row = '\n'.join(titles) + '\nTổng 480 file'
+            assert preview.get('1.0', 'end-1c') == one_line
+            assert preview.cget('state') == 'disabled'
+            with patch.object(app, 'clipboard_clear') as clear, patch.object(app, 'clipboard_append') as copy:
+                buttons['Sao chép'].invoke()
+                clear.assert_called_once()
+                copy.assert_called_once_with(one_line)
+                formats['Liệt kê theo hàng'].invoke()
+                assert preview.get('1.0', 'end-1c') == per_row
+                destination = tmp_path / 'ten_tab.txt'
+                with patch('app.filedialog.asksaveasfilename', return_value=str(destination)) as save:
+                    buttons['Xuất TXT…'].invoke()
+                assert save.call_args.kwargs['defaultextension'] == '.txt'
+                assert destination.read_bytes() == per_row.encode('utf-8')
+                copy.assert_called_once()
         finally:
             app.destroy()
 
@@ -159,7 +252,7 @@ def test_project_tab_manages_saved_projects_without_leaving_view(tmp_path):
             app.notebook.select(app.project_tab)
             app.update()
             assert app.notebook.tab(app.project_tab, 'text') == 'Dự án'
-            assert not app.setup_area.winfo_ismapped()
+            assert not app.workspace.winfo_ismapped()
             assert app.empty_projects.winfo_ismapped()
             assert app.activate_project_button.instate(['disabled'])
 
@@ -193,8 +286,8 @@ def test_project_tab_manages_saved_projects_without_leaving_view(tmp_path):
             assert second_folder.is_dir()
             assert app.project.root.name == first
 
-            app.notebook.select(app.files_tab)
+            app.show_workspace()
             app.update()
-            assert app.setup_area.winfo_ismapped()
+            assert app.workspace.winfo_ismapped()
         finally:
             app.destroy()

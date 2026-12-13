@@ -110,7 +110,7 @@ class GoogleService:
             raise ValueError(f'Tên {title!r} khớp nhiều tab. Hãy đổi tên trước khi tải lên.')
         return matches[0] if matches else None
 
-    def upload(self, sid, entry, policy, log, history=None, account=''):
+    def upload(self, sid, entry, policy, log):
         if policy not in POLICIES:
             raise ValueError('Chính sách không hợp lệ.')
         planned = list(entry.targets)
@@ -118,37 +118,22 @@ class GoogleService:
             raise ValueError('File lỗi hoặc trùng nội bộ.')
         if not planned:
             return 0, 0, []
-        try:
-            if signature(entry.path) != entry.signature:
-                raise ValueError('File đã thay đổi sau khi quét. Hãy quét lại.')
-            _, remote, editable, reason = self.access(sid)
-            if not editable:
-                raise PermissionError(reason)
-            existing_tabs = [self.matching_tab(remote, destination) for _, destination in planned]
-        except Exception as exc:
-            if history:
-                history.add(sid, account, entry.path.name, ', '.join(t for _, t in planned), policy, 'Lỗi', str(exc))
-            raise
+        if signature(entry.path) != entry.signature:
+            raise ValueError('File đã thay đổi sau khi quét. Hãy quét lại.')
+        _, remote, editable, reason = self.access(sid)
+        if not editable:
+            raise PermissionError(reason)
+        existing_tabs = [self.matching_tab(remote, destination) for _, destination in planned]
         if policy == 'skip' and any(existing_tabs):
-            message = 'File có tên sheet đã tồn tại. Hãy chọn chế độ tải lên khác.'
-            if history:
-                history.add(sid, account, entry.path.name, ', '.join(t for _, t in planned), policy, 'Bị chặn', message)
-            raise ValueError(message)
+            raise ValueError('File có tên sheet đã tồn tại. Hãy chọn chế độ tải lên khác.')
 
         from googleapiclient.http import MediaFileUpload
 
         temp_id = None
         copied = blocked = 0
         problems = []
-        run_id = uuid.uuid4().hex
-        temp_name = '_ESM_TEMP_' + run_id
-        events = {}
-        sent = set()
+        temp_name = '_ESM_TEMP_' + uuid.uuid4().hex
         try:
-            if history:
-                for _, desired in planned:
-                    events[desired] = history.add(sid, account, entry.path.name, desired, policy,
-                                                  'Đang xử lý / chưa xác nhận', run_id=run_id)
             media = MediaFileUpload(str(entry.path), mimetype=MIMES[entry.path.suffix.lower()], resumable=False)
             try:
                 tmp = self.write(self.drive.files().create(
@@ -163,14 +148,11 @@ class GoogleService:
                 _, remote = self.metadata(sid)
                 if any(self.matching_tab(remote, dest) for _, dest in planned):
                     message = 'Tên tab đích vừa xuất hiện; dừng trước khi sao chép.'
-                    if history:
-                        for desired in list(events):
-                            history.finish(events[desired], 'Bị chặn', message)
-                            del events[desired]
                     log('  ! ' + message)
                     return 0, len(planned), problems
             for src, desired in planned:
                 new_id = None
+                copy_sent = False
                 try:
                     source_tab = self.matching_tab(source, src)
                     if not source_tab:
@@ -181,7 +163,7 @@ class GoogleService:
                         blocked += 1
                         raise ValueError('Tab đích vừa xuất hiện; chặn đẩy trùng tên.')
                     original_id = existing['sheetId'] if existing else None
-                    sent.add(desired)
+                    copy_sent = True
                     response = self.write(self.sheets.spreadsheets().sheets().copyTo(
                         spreadsheetId=temp_id, sheetId=source_tab['sheetId'], body={'destinationSpreadsheetId': sid}))
                     new_id = response['sheetId']
@@ -197,12 +179,11 @@ class GoogleService:
                         raise RuntimeError('Sheet đích đã thay đổi trong lúc đẩy; giữ bản sao để kiểm tra.')
                     if existing and policy == 'skip':
                         raise RuntimeError('Tab đích vừa xuất hiện trong lúc sao chép; giữ bản sao để kiểm tra.')
-                    result_id = new_id
                     if policy == 'content' and existing:
                         if existing.get('sheetType', 'GRID') != 'GRID':
                             raise ValueError('Chỉ thay thế nội dung sheet dạng lưới.')
                         requests = content_requests(new_props, existing, self.column_widths(sid, new_props))
-                        actual, backup, result_id = existing['title'], None, existing['sheetId']
+                        actual, backup = existing['title'], None
                     else:
                         titles = {key(p['title']) for p in other.values()}
                         requests, actual, backup = rename_requests(
@@ -213,18 +194,12 @@ class GoogleService:
                     msg = f'{src}: {exc}'
                     if new_id is not None:
                         msg += f' | Kiểm tra tab gid={new_id}; có thể đã sao chép hoặc đổi tên.'
-                    elif desired in sent:
+                    elif copy_sent:
                         msg += ' | Kiểm tra tab vừa sao chép trước khi chạy lại.'
                     problems.append(msg)
                     log('  ! ' + msg)
-                    if history:
-                        history.finish(events[desired], 'Chưa xác nhận' if desired in sent else 'Lỗi', msg)
-                        del events[desired]
                 else:
                     copied += 1
-                    if history:
-                        history.finish(events[desired], 'Thành công', f'{actual} | gid={result_id}')
-                        del events[desired]
                     log(f'  ✓ {src} → {actual}' + (f' | bản cũ: {backup}' if backup else ''))
         finally:
             if temp_id:
@@ -234,10 +209,6 @@ class GoogleService:
                     msg = f'Không dọn được file tạm {temp_name} ({temp_id}): {exc}'
                     problems.append(msg)
                     log('  ! ' + msg)
-            if history:
-                for dest, event in events.items():
-                    history.finish(event, 'Chưa xác nhận' if dest in sent else 'Lỗi',
-                                   'Lượt đẩy chưa hoàn tất; xem nhật ký trước khi thử lại.')
         return copied, blocked, problems
 
     def delete_sheets(self, sid, selected):

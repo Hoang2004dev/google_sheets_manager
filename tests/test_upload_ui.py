@@ -103,8 +103,6 @@ def test_large_file_search_coalesces_and_preserves_hidden_selection(monkeypatch)
         app.entries = [SimpleNamespace(path=Path(f'tep-{i}.xlsx'), targets=[('Sheet1', f'{i}')],
                                        status='Chưa có', detail='') for i in range(600)]
         app.sid = 'project'
-        summaries = Mock(return_value=({}, {}))
-        monkeypatch.setattr(app.history, 'summaries', summaries)
         app.render_files()
         app.tree.selection_set('0')
         app.update()
@@ -131,6 +129,5 @@ def test_large_file_search_coalesces_and_preserves_hidden_selection(monkeypatch)
         assert app.tree.get_children() == ('529',)
         assert app.tree.exists('0')
         assert app.selected == {0}
-        summaries.assert_called_once_with('project')
     finally:
         app.destroy()

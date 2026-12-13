@@ -1,32 +1,20 @@
-from pathlib import Path
 import pytest
-from openpyxl import Workbook
-from project_tools import *
+from project_tools import ProjectState, clean_name, count_rows, plan_renames, range_tabs, save_json, sequence_request
 
 
 def p(i,name): return {'sheetId':i,'title':name,'gridProperties':{'rowCount':100,'columnCount':10}}
 
 
-def test_catalog(tmp_path):
-    wb=Workbook(); ws=wb.active
-    ws.append(['TIÊU ĐỀ','MÃ TẠM','H_01','SHS_01','SH_02','SHS_02'])
-    ws.append(['Khai sinh','TMP1',97,427,98,428]); ws.append(['Khai tử','TMP2',None,428,None,429.1]); path=tmp_path/'dm.xlsx'; wb.save(path)
-    cat=read_catalog(path); assert cat['records'][1]['aliases']=={'01':'97-428','02':'98-429.1'}
-    assert cat['records'][0]['temp']=='TMP1'
-
-
-def test_catalog_combined(tmp_path):
-    wb=Workbook(); ws=wb.active; ws.append(['TIÊU ĐỀ MÃ TẠM','SH_01','SHS_01']); ws.append(['ABC',1,1]); path=tmp_path/'a.xlsx'; wb.save(path)
-    r=read_catalog(path)['records'][0]; assert r['temp']==r['title']=='ABC'
-
-
-def test_identity_and_conflict(tmp_path):
-    s=ProjectState(tmp_path,'id'); s.data['catalog']={'records':[dict(base='1-1',aliases={'01':'1-1','02':'1-2'},temp='',title=''),dict(base='1-2',aliases={'01':'1-2','02':'1-3'},temp='',title='')]}
-    s.observe([p(1,'1-2')]); r,m,u=s.compare([p(1,'1-2')],'all'); assert r[0]['status']=='Mơ hồ' and len(u)==2 and not m
-    s.bind(1,'1-1'); guid=s.data['bindings']['1']['guid']; s.observe([p(1,'other')]); s=ProjectState(tmp_path,'id'); assert s.data['bindings']['1']['guid']==guid
-    r,m,u=s.compare([p(1,'other')],'all'); assert r[0]['record']['base']=='1-1' and m[0]['base']=='1-2'
-    assert any(h['before']=='1-2' and h['after']=='other' for h in s.data['history'])
-    assert not ProjectState(tmp_path,'other').data['bindings']
+def test_existing_project_data_survives_preference_changes(tmp_path):
+    state = ProjectState(tmp_path, 'id')
+    assert state.data == {'counts': {}}
+    legacy = {'catalog': {'records': [{'base': '1-1'}]}, 'history': [{'after': '1-1'}],
+              'bindings': {'1': {'guid': 'old'}}, 'counts': {'1': 25}}
+    save_json(state.path, legacy)
+    state = ProjectState(tmp_path, 'id')
+    state.data['prefs'] = {'auto_sync': False}
+    state.save()
+    assert ProjectState(tmp_path, 'id').data == {**legacy, 'prefs': {'auto_sync': False}}
 
 
 def test_rename():

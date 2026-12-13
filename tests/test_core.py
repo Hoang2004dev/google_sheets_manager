@@ -1,8 +1,10 @@
 import tempfile
 import unittest
+import sys
 from pathlib import Path
+from unittest.mock import patch
 from openpyxl import Workbook
-from core import spreadsheet_id, scan, classify, title, key, unique_title, rename_requests, natural, signature
+from core import spreadsheet_id, scan, classify, title, key, unique_title, rename_requests, natural, signature, native_sheet_names
 from google_service import GoogleService
 
 class CoreTests(unittest.TestCase):
@@ -33,6 +35,31 @@ class CoreTests(unittest.TestCase):
     def test_first_visible(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d)/'1-1.xlsx'; w=Workbook(); w.active.sheet_state='hidden'; w.create_sheet('visible'); w.save(p); w.close(); self.assertEqual(scan(p.parent,False,False)[0].targets,[('visible','1-1')])
+    def test_native_scan_matches_compatibility_reader(self):
+        binary = Path(__file__).resolve().parents[1] / 'native' / 'target' / 'release'
+        binary /= 'excel-scan.exe' if sys.platform == 'win32' else 'excel-scan'
+        if not binary.is_file():
+            self.skipTest('Build the Rust scanner to exercise the native scan')
+        with tempfile.TemporaryDirectory() as d:
+            folder = Path(d)
+            path = folder / 'Hồ sơ 1-2.XLSX'
+            workbook = Workbook()
+            workbook.active.sheet_state = 'hidden'
+            workbook.create_sheet('Văn bản')
+            workbook.create_sheet('Nội bộ').sheet_state = 'veryHidden'
+            workbook.create_sheet('Tài liệu')
+            workbook.save(path)
+            workbook.close()
+            macro = folder / '1-3.xlsm'
+            macro.write_bytes(path.read_bytes())
+            corrupt = folder / '1-4.xlsx'
+            corrupt.write_bytes(b'invalid workbook')
+            self.assertEqual(native_sheet_names([path, macro, corrupt]), {
+                path: ['Văn bản', 'Tài liệu'], macro: ['Văn bản', 'Tài liệu'],
+            })
+            native = scan(folder, False, True)
+            with patch('core.native_sheet_names', return_value={}):
+                self.assertEqual(native, scan(folder, False, True))
     def test_offline(self):
         with tempfile.TemporaryDirectory() as d:
             p=Path(d); self.workbook(p/'1-1.xlsx'); es=scan(p,False,False); classify(es,{},False); self.assertEqual(es[0].status,'Chưa đối chiếu')

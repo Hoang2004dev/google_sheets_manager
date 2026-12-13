@@ -15,7 +15,6 @@ from sheet_runner import SheetRunner
 from core import scan, classify, spreadsheet_id
 from google_service import login
 from project_ui import AUTO_SYNC_MS, ProjectUI
-from upload_history import UploadHistory
 from platform_support import ensure_data_directory, open_directory, private_write
 
 DATA = ensure_data_directory()
@@ -32,16 +31,19 @@ POLICY_LABELS = {
     'Thay sheet, giữ bản sao': 'backup',
 }
 
-BACKGROUND = '#F3F6F3'
+BACKGROUND = '#F5F8F8'
 SURFACE = '#FFFFFF'
-INK = '#1E312A'
-MUTED = '#52665C'
-BORDER = '#CFDAD3'
-ACCENT = '#216C54'
-HEADER = '#1D4238'
+INK = '#263C44'
+MUTED = '#4F6871'
+BORDER = '#CEDDDF'
+ACCENT = '#286F63'
+TOOLBAR = '#ECF4F4'
+PANE_HEADER = '#EFF7F2'
+SHEETS_HEADER = '#EFF5FA'
 ZOOM_LEVELS = (85, 100, 125, 150, 175, 200)
-BASE_TEXT_SIZE = 16
+BASE_TEXT_SIZE = 14
 MIN_WINDOW = (800, 560)
+MIN_PANE_WIDTH = 300
 # Space for wider labels and taller rows as the font grows.
 SPACE_PER_PIXEL = (48, 22)
 SEARCH_DELAY_MS = 100
@@ -91,7 +93,7 @@ class App(ProjectUI, tk.Tk):
         self.title('Excel → Google Sheets Manager 2.3')
         sw, sh = self.winfo_screenwidth(), self.winfo_screenheight()
         self.screen_space = (sw - 32, sh - 72)
-        self.auto_text_size = min(26, max(18, round(12 * float(self.tk.call('tk', 'scaling'))), round(sh / 75)))
+        self.auto_text_size = min(20, max(14, round(10 * float(self.tk.call('tk', 'scaling'))), round(sh / 90)))
         families = set(tkfont.families(self))
         self.ui_font = 'Segoe UI' if 'Segoe UI' in families else ('DejaVu Sans' if 'DejaVu Sans' in families else tkfont.nametofont('TkDefaultFont').actual('family'))
         self.mono_font = 'Consolas' if 'Consolas' in families else tkfont.nametofont('TkFixedFont').actual('family')
@@ -115,9 +117,6 @@ class App(ProjectUI, tk.Tk):
         self.file_stats = Counter()
         self.visible_files = set()
         self.remote_index = {}
-        self.history_summary_sid = None
-        self.history_summary = ({}, {})
-        self.upload_history_dirty = True
         self.saved_config = None
         self.access_snapshot = None
         self.link = tk.StringVar(value=cfg.get('link', '')); self.folder = tk.StringVar(value=cfg.get('folder', ''))
@@ -128,7 +127,6 @@ class App(ProjectUI, tk.Tk):
         self.access_status = tk.StringVar(value='Chưa kiểm tra quyền' if self.link.get() else 'Chưa nhập link Google Sheets')
         self.summary = tk.StringVar(value='Chưa quét thư mục'); self.progress_text = tk.StringVar(value='Sẵn sàng')
         self.logged_out = cfg.get('logged_out', False)
-        self.history = UploadHistory(DATA / 'upload_history.sqlite3')
         self.init_projects(DATA, cfg)
         self.make_ui()
         width = min(self.screen_space[0], max(1040, min(round(sw * 0.78), round(sh * 1.45))))
@@ -155,48 +153,56 @@ class App(ProjectUI, tk.Tk):
         self.text_font = tkfont.Font(self, family=self.ui_font, size=-size)
         self.bold_font = tkfont.Font(self, family=self.ui_font, size=-size, weight='bold')
         self.tab_font = tkfont.Font(self, family=self.ui_font, size=-(size - 1), weight='bold')
-        self.title_font = tkfont.Font(self, family=self.ui_font, size=-(size + 5), weight='bold')
+        self.title_font = tkfont.Font(self, family=self.ui_font, size=-(size + 1), weight='bold')
         self.log_font = tkfont.Font(self, family=self.mono_font, size=-size)
         self.option_add('*TCombobox*Listbox.font', self.text_font)
         self.option_add('*Menu.font', self.text_font)
         style.configure('.', font=self.text_font, background=SURFACE, foreground=INK, bordercolor=BORDER,
                         lightcolor=BORDER, darkcolor=BORDER, focuscolor=ACCENT)
-        style.configure('Window.TFrame', background=BACKGROUND)
-        style.configure('Header.TFrame', background=HEADER)
-        style.configure('Title.TLabel', font=self.title_font, background=HEADER, foreground=SURFACE)
-        style.configure('Header.TLabel', background=HEADER, foreground='#D3E9DC')
+        style.configure('Toolbar.TFrame', background=TOOLBAR)
+        style.configure('PaneHeader.TFrame', background=PANE_HEADER)
+        style.configure('PaneTitle.TLabel', font=self.title_font, background=PANE_HEADER, foreground='#27594E')
+        style.configure('PaneMeta.TLabel', background=PANE_HEADER, foreground=MUTED)
+        style.configure('Sheets.PaneHeader.TFrame', background=SHEETS_HEADER)
+        style.configure('Sheets.PaneTitle.TLabel', background=SHEETS_HEADER, foreground='#325B77')
+        style.configure('Sheets.PaneMeta.TLabel', background=SHEETS_HEADER)
         style.configure('Section.TLabel', font=self.bold_font)
         style.configure('Muted.TLabel', foreground=MUTED)
-        style.configure('Status.TLabel', background=BACKGROUND, foreground=MUTED)
+        style.configure('Status.TLabel', background=TOOLBAR, foreground=MUTED)
+        style.configure('Ready.TLabel', background=TOOLBAR, foreground='#4E8076')
+        style.configure('Busy.TLabel', background=TOOLBAR, foreground='#986425')
         style.configure('Card.TFrame', relief='solid', borderwidth=1)
-        style.configure('TButton', font=self.text_font, padding=(10, 4), width=0)
-        style.map('TButton', background=[('active', '#EAF2ED'), ('disabled', '#F1F4F2')],
-                  foreground=[('disabled', '#596C63')])
-        style.configure('Accent.TButton', font=self.bold_font, background=ACCENT, foreground=SURFACE, bordercolor=ACCENT)
-        style.map('Accent.TButton', background=[('disabled', '#E1EAE5'), ('pressed', HEADER), ('active', '#17533F')],
-                  foreground=[('disabled', '#4D6257')], bordercolor=[('disabled', BORDER)])
-        style.configure('Header.TButton', background='#2A5646', foreground=SURFACE, bordercolor='#628477',
-                        lightcolor=HEADER, darkcolor=HEADER, focuscolor=SURFACE)
-        style.map('Header.TButton', background=[('disabled', '#32594B'), ('active', '#3A6958')],
-                  foreground=[('disabled', '#BDD6CA')])
-        style.configure('Header.TMenubutton', background='#2A5646', foreground=SURFACE, bordercolor='#628477',
-                        lightcolor=HEADER, darkcolor=HEADER, arrowcolor=SURFACE, padding=(9, 4))
-        style.map('Header.TMenubutton', background=[('active', '#3A6958')])
-        style.configure('TEntry', padding=(7, 4))
+        style.configure('TButton', font=self.text_font, padding=(7, 3), width=0, bordercolor='#BBD0D3')
+        style.map('TButton', background=[('disabled', '#F1F5F5'), ('pressed', '#DEEEEA'), ('active', '#EDF6F4')],
+                  foreground=[('disabled', '#65787C')])
+        style.configure('Accent.TButton', font=self.bold_font, background=ACCENT, foreground=SURFACE,
+                        bordercolor=ACCENT, lightcolor=ACCENT, darkcolor=ACCENT, focuscolor='#C7EBE2')
+        style.map('Accent.TButton', background=[('disabled', '#E3EEEB'), ('pressed', '#20584E'), ('active', '#246458')],
+                  foreground=[('disabled', MUTED)], bordercolor=[('disabled', '#CEDFDC')],
+                  lightcolor=[('disabled', '#CEDFDC')], darkcolor=[('disabled', '#CEDFDC')])
+        style.configure('TMenubutton', width=0, arrowcolor='#3D676D', padding=(7, 3), bordercolor='#BBD0D3')
+        style.map('TMenubutton', background=[('disabled', '#F1F5F5'), ('pressed', '#DEEEEA'), ('active', '#EDF6F4')],
+                  foreground=[('disabled', '#65787C')])
+        style.configure('TEntry', padding=(6, 3), fieldbackground=SURFACE, bordercolor='#BED0D4')
+        style.map('TEntry', fieldbackground=[('disabled', '#EFF4F4')], bordercolor=[('focus', '#59938A')])
         style.configure('TCheckbutton', indicatorsize=12)
-        style.configure('TCombobox', padding=(5, 4), arrowsize=13)
-        style.map('TCombobox', fieldbackground=[('readonly', SURFACE), ('disabled', '#F1F4F2')],
+        style.configure('TCombobox', padding=(5, 3), arrowsize=12, background='#F3F7F7', arrowcolor='#3D676D')
+        style.map('TCombobox', fieldbackground=[('readonly', SURFACE), ('disabled', '#EFF4F4')],
                   selectbackground=[('readonly', SURFACE)], selectforeground=[('readonly', INK)])
-        style.configure('TNotebook', background=BACKGROUND, borderwidth=1, tabmargins=(0, 0, 0, 0))
-        style.configure('TNotebook.Tab', padding=(4, 5), font=self.tab_font)
-        style.map('TNotebook.Tab', background=[('selected', SURFACE), ('active', '#E7EFE9'), ('!selected', '#E4ECE7')],
+        style.configure('TNotebook', background=TOOLBAR, borderwidth=1, tabmargins=(6, 0, 0, 0))
+        style.configure('TNotebook.Tab', padding=(12, 5), font=self.tab_font)
+        style.map('TNotebook.Tab', background=[('selected', '#DCEEE7'), ('active', '#E3EFF2'), ('!selected', TOOLBAR)],
                   foreground=[('selected', ACCENT), ('!selected', MUTED)])
-        row_height = self.text_font.metrics('linespace') + 10
-        style.configure('Treeview', rowheight=row_height, fieldbackground=SURFACE, background=SURFACE)
-        style.configure('Treeview.Heading', font=self.bold_font, padding=(8, 5), background='#EEF3EF')
-        style.map('Treeview', background=[('selected', '#C8E8D9')], foreground=[('selected', '#163D2C')])
-        style.configure('TScrollbar', arrowsize=14)
-        style.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor='#DCE7E0')
+        row_height = self.text_font.metrics('linespace') + 7
+        style.configure('Treeview', rowheight=row_height, fieldbackground=SURFACE, background=SURFACE,
+                        borderwidth=0, relief='flat')
+        style.configure('Treeview.Heading', font=self.bold_font, padding=(6, 4), background='#E9F0F3',
+                        borderwidth=1, relief='flat')
+        style.map('Treeview', background=[('selected', '#D5E9EC')], foreground=[('selected', '#224C57')])
+        style.configure('TScrollbar', arrowsize=12, background='#C8D9DE', troughcolor=BACKGROUND,
+                        bordercolor=BACKGROUND, lightcolor='#C8D9DE', darkcolor='#C8D9DE', arrowcolor=MUTED)
+        style.map('TScrollbar', background=[('active', '#A5C2C9')])
+        style.configure('Horizontal.TProgressbar', background=ACCENT, troughcolor='#DCEAE9')
 
     def fitting_text_size(self, width, height):
         room = min((area - minimum) // step for area, minimum, step in zip(
@@ -210,23 +216,25 @@ class App(ProjectUI, tk.Tk):
         self.text_font.configure(size=-size)
         self.bold_font.configure(size=-size)
         self.tab_font.configure(size=-(size - 1))
-        self.title_font.configure(size=-(size + 5))
+        self.title_font.configure(size=-(size + 1))
         self.log_font.configure(size=-size)
 
         ratio = size / BASE_TEXT_SIZE
         style = ttk.Style(self)
-        style.configure('Treeview', rowheight=self.text_font.metrics('linespace') + round(10 * ratio))
-        style.configure('Treeview.Heading', padding=(round(8 * ratio), round(5 * ratio)))
-        style.configure('TButton', padding=(round(10 * ratio), round(4 * ratio)))
-        style.configure('Header.TMenubutton', padding=(round(9 * ratio), round(4 * ratio)))
-        style.configure('TEntry', padding=(round(7 * ratio), round(4 * ratio)))
+        style.configure('Treeview', rowheight=self.text_font.metrics('linespace') + round(7 * ratio))
+        style.configure('Treeview.Heading', padding=(round(6 * ratio), round(4 * ratio)))
+        style.configure('TButton', padding=(round(7 * ratio), round(3 * ratio)))
+        style.configure('TMenubutton', padding=(round(7 * ratio), round(3 * ratio)))
+        style.configure('TEntry', padding=(round(6 * ratio), round(3 * ratio)))
         style.configure('TCheckbutton', indicatorsize=round(12 * ratio))
-        style.configure('TCombobox', padding=(round(5 * ratio), round(4 * ratio)), arrowsize=round(13 * ratio))
-        style.configure('TNotebook.Tab', padding=(round(4 * ratio), round(5 * ratio)))
-        style.configure('TScrollbar', arrowsize=round(14 * ratio))
+        style.configure('TCombobox', padding=(round(5 * ratio), round(3 * ratio)), arrowsize=round(12 * ratio))
+        style.configure('TNotebook.Tab', padding=(round(12 * ratio), round(5 * ratio)))
+        style.configure('TScrollbar', arrowsize=round(12 * ratio))
         for tree, columns in self.table_columns.items():
             for column, width, minimum in columns:
                 tree.column(column, width=round(width * ratio), minwidth=round(minimum * ratio))
+        for pane in self.workspace.panes():
+            self.workspace.paneconfigure(pane, minsize=round(MIN_PANE_WIDTH * ratio))
 
     def set_zoom(self, zoom, viewport=None):
         self.zoom.set(zoom)
@@ -289,8 +297,8 @@ class App(ProjectUI, tk.Tk):
         return 'break'
 
     def make_zoom_menu(self, parent):
-        self.zoom_button = ttk.Menubutton(parent, style='Header.TMenubutton', takefocus=True)
-        self.zoom_button.grid(row=0, column=3, padx=(8, 0))
+        self.zoom_button = ttk.Menubutton(parent, width=0, takefocus=True)
+        self.zoom_button.pack(side='right', padx=(4, 0))
         menu = tk.Menu(self.zoom_button, tearoff=False, font=self.text_font)
         self.zoom_button.configure(menu=menu)
         menu.add_radiobutton(label='Tự động theo cửa sổ', variable=self.zoom, value=0,
@@ -312,97 +320,131 @@ class App(ProjectUI, tk.Tk):
 
     def make_ui(self):
         self.configure_styles()
-        header = ttk.Frame(self, style='Header.TFrame', padding=(16, 9))
-        header.pack(fill='x')
-        header.columnconfigure(1, weight=1)
-        ttk.Label(header, text='Excel → Google Sheets', style='Title.TLabel').grid(row=0, column=0)
-        ttk.Label(header, textvariable=self.auth_status, style='Header.TLabel', width=1, anchor='e').grid(
-            row=0, column=1, sticky='ew', padx=8)
-        account = ttk.Button(header, text='Tài khoản Google…', command=self.show_account, style='Header.TButton')
-        account.grid(row=0, column=2)
-        self.controls.append(account)
-        self.make_zoom_menu(header)
+        toolbar = ttk.Frame(self, style='Toolbar.TFrame', padding=(6, 4))
+        toolbar.pack(fill='x')
+        self.btn(toolbar, 'Thư mục Excel…', self.choose_folder)
+        self.btn(toolbar, 'Google Sheets…', self.show_sheet_connection)
+        ttk.Separator(toolbar, orient='vertical').pack(side='left', fill='y', padx=5, pady=4)
+        self.btn(toolbar, 'Quét và đối chiếu', self.refresh, accent=True)
+        _, menu = self.action_menu(toolbar, 'Hiển thị', locked=False)
+        for label, mode in (('Hai khung', 'both'), ('Tệp Excel', 'files'), ('Google Sheets', 'sheets')):
+            menu.add_command(label=label, command=lambda value=mode: self.choose_workspace_view(value))
+        menu.add_separator()
+        menu.add_command(label='Chia đều hai khung', command=self.balance_workspace)
+        self.make_zoom_menu(toolbar)
+        self.btn(toolbar, 'Tài khoản…', self.show_account, side='right')
+        ttk.Separator(self).pack(fill='x')
 
-        outer = ttk.Frame(self, style='Window.TFrame', padding=(14, 10, 14, 6))
-        outer.pack(fill='both', expand=True)
-        outer.columnconfigure(0, weight=1)
-        outer.rowconfigure(1, weight=1)
-        self.make_setup(outer)
-        self.notebook = ttk.Notebook(outer)
-        self.notebook.grid(row=1, column=0, sticky='nsew')
-        self.files_tab = ttk.Frame(self.notebook, padding=9)
-        remote = ttk.Frame(self.notebook, padding=9)
-        self.project_tab = ttk.Frame(self.notebook, padding=9)
-        self.logs_tab = ttk.Frame(self.notebook, padding=9)
-        self.notebook.add(self.files_tab, text='Tệp Excel')
-        self.notebook.add(remote, text='Google Sheets')
+        self.notebook = ttk.Notebook(self)
+        self.workspace_tab = ttk.Frame(self.notebook)
+        self.project_tab = ttk.Frame(self.notebook, padding=10)
+        self.logs_tab = ttk.Frame(self.notebook, padding=10)
+        self.notebook.add(self.workspace_tab, text='Đối chiếu')
         self.notebook.add(self.project_tab, text='Dự án')
         self.notebook.add(self.logs_tab, text='Nhật ký')
         self.notebook.enable_traversal()
-        self.make_files_tab(self.files_tab)
-        self.make_remote_tab(remote)
+        self.workspace = tk.PanedWindow(self.workspace_tab, orient='horizontal', bg=BORDER,
+                                        borderwidth=0, sashwidth=7, sashcursor='sb_h_double_arrow')
+        self.workspace.pack(fill='both', expand=True)
+        self.files_pane = ttk.Frame(self.workspace)
+        self.sheets_pane = ttk.Frame(self.workspace)
+        self.workspace_mode = None
+        self.split_fraction = 0.54
+        self.make_files_pane(self.files_pane)
+        self.make_sheets_pane(self.sheets_pane)
         self.make_project_tab(self.project_tab)
         self.make_logs_tab(self.logs_tab)
-        self.catalog_ui(self.notebook)
-        history = ttk.Frame(self.notebook, padding=9)
-        self.notebook.add(history, text='Lịch sử tải lên')
-        self.upload_history_tab = history
-        self.notebook.bind('<<NotebookTabChanged>>', self.render_active_tab)
-        history.columnconfigure(0, weight=1)
-        history.rowconfigure(0, weight=1)
-        self.history_tree = self.table(history, 0, [
-            ('at', 'Thời gian', 205), ('account', 'Tài khoản', 175), ('file', 'Tệp Excel', 180),
-            ('target', 'Tab đích', 150), ('policy', 'Chế độ', 190), ('status', 'Kết quả', 135),
-            ('detail', 'Chi tiết', 360),
-        ])
+        self.workspace.bind('<Double-Button-1>', lambda _: self.balance_workspace())
 
-        bottom = ttk.Frame(outer, style='Window.TFrame')
-        bottom.grid(row=2, column=0, sticky='ew', pady=(5, 0))
-        bottom.columnconfigure(0, weight=1)
+        bottom = ttk.Frame(self, style='Toolbar.TFrame', padding=(8, 3))
+        bottom.pack(side='bottom', fill='x')
+        ttk.Separator(self).pack(side='bottom', fill='x')
+        self.notebook.pack(fill='both', expand=True)
+        bottom.columnconfigure(1, weight=1)
+        self.status_light = ttk.Label(bottom, text='●', style='Ready.TLabel')
+        self.status_light.grid(row=0, column=0, padx=(0, 6))
         ttk.Label(bottom, textvariable=self.progress_text, width=1, style='Status.TLabel').grid(
-            row=0, column=0, sticky='ew')
-        self.progress = ttk.Progressbar(bottom, mode='determinate', length=136)
-        self.progress.grid(row=0, column=1, padx=(10, 6))
-        self.stop_btn = self.btn(bottom, 'Dừng', self.request_stop, grid=(0, 2), locked=False)
+            row=0, column=1, sticky='ew')
+        self.progress = ttk.Progressbar(bottom, mode='determinate', length=98)
+        self.progress.grid(row=0, column=2, padx=(8, 4))
+        self.stop_btn = self.btn(bottom, 'Dừng', self.request_stop, grid=(0, 3), locked=False)
         self.stop_btn.state(['disabled'])
+        ttk.Label(bottom, textvariable=self.auth_status, width=23, style='Status.TLabel', anchor='e').grid(
+            row=0, column=4, padx=(8, 0), sticky='e')
         self.bind('<Control-f>', self.focus_search)
+        self.show_workspace('both')
         self.update_summary()
 
-    def make_setup(self, parent):
-        setup = self.setup_area = ttk.Frame(parent, style='Window.TFrame')
-        setup.grid(row=0, column=0, sticky='ew', pady=(0, 9))
-        setup.columnconfigure((0, 1), weight=1, uniform='setup')
-        sheet = ttk.Frame(setup, style='Card.TFrame', padding=(11, 7))
-        sheet.grid(row=0, column=0, sticky='nsew', padx=(0, 5))
-        sheet.columnconfigure(0, weight=1)
-        folder = ttk.Frame(setup, style='Card.TFrame', padding=(11, 7))
-        folder.grid(row=0, column=1, sticky='nsew', padx=(5, 0))
-        folder.columnconfigure(0, weight=1)
+    def show_workspace(self, mode=None):
+        if mode is not None and mode != self.workspace_mode:
+            if self.workspace_mode == 'both' and self.workspace.winfo_width() > MIN_PANE_WIDTH * 2:
+                self.split_fraction = self.workspace.sash_coord(0)[0] / self.workspace.winfo_width()
+            for pane in self.workspace.panes():
+                self.workspace.forget(pane)
+            minimum = round(MIN_PANE_WIDTH * self.text_size / BASE_TEXT_SIZE)
+            for pane, hidden_in in ((self.files_pane, 'sheets'), (self.sheets_pane, 'files')):
+                if mode != hidden_in:
+                    self.workspace.add(pane, minsize=minimum, stretch='always')
+            split = mode == 'both'
+            self.tree.configure(displaycolumns=('n', 'file', 'status', 'target') if split else '#all')
+            self.remote_tree.configure(displaycolumns=('n', 'name', 'state', 'rows') if split else '#all')
+            self.workspace_mode = mode
+            if split:
+                self.schedule_view(self.place_workspace_sash, 0)
+        self.notebook.select(self.workspace_tab)
 
-        sheet_header = ttk.Frame(sheet)
-        sheet_header.grid(row=0, column=0, sticky='ew')
-        ttk.Label(sheet_header, text='Link Google Sheets', style='Section.TLabel').pack(side='left')
-        self.project_bar(sheet_header)
-        self.ent(sheet, self.link, 1, 0)
-        sheet_actions = ttk.Frame(sheet)
-        sheet_actions.grid(row=2, column=0, sticky='ew')
-        self.btn(sheet_actions, 'Kiểm tra quyền', self.check_access)
-        self.btn(sheet_actions, 'Mở trang tính', self.open_sheet)
-        ttk.Label(sheet, textvariable=self.access_status, style='Muted.TLabel', width=1).grid(
-            row=3, column=0, sticky='ew', pady=(2, 0))
+    def choose_workspace_view(self, mode):
+        if self.manage_panel.winfo_manager():
+            self.manage_panel.grid_remove()
+            self.manage_toggle.configure(text='Quản lý tab…')
+        self.show_workspace(mode)
 
-        folder_header = ttk.Frame(folder)
-        folder_header.grid(row=0, column=0, columnspan=2, sticky='ew')
-        ttk.Label(folder_header, text='Thư mục Excel', style='Section.TLabel').pack(side='left')
-        self.ent(folder, self.folder, 1, 0)
-        self.btn(folder, 'Chọn thư mục…', self.choose_folder, grid=(1, 1))
-        self.btn(folder, 'Quét và đối chiếu', self.refresh, grid=(2, 0), accent=True).grid_configure(sticky='w')
-        options = ttk.Frame(folder)
-        options.grid(row=3, column=0, columnspan=2, sticky='ew', pady=(2, 0))
-        for text, variable in (('Gồm thư mục con', self.recursive), ('Mọi tab hiển thị', self.all_tabs)):
-            check = ttk.Checkbutton(options, text=text, variable=variable)
-            check.pack(side='left', padx=(0, 10))
-            self.controls.append(check)
+    def place_workspace_sash(self):
+        if self.workspace_mode == 'both' and self.workspace.winfo_width() > 1:
+            self.workspace.sash_place(0, round(self.workspace.winfo_width() * self.split_fraction), 0)
+
+    def balance_workspace(self):
+        self.choose_workspace_view('both')
+        self.split_fraction = 0.5
+        self.schedule_view(self.place_workspace_sash, 0)
+        return 'break'
+
+    def show_sheet_connection(self):
+        dialog = tk.Toplevel(self)
+        dialog.title('Kết nối Google Sheets')
+        dialog.transient(self)
+        panel = ttk.Frame(dialog, padding=14)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text='Link hoặc ID trang tính', style='Section.TLabel').pack(anchor='w')
+        link = tk.StringVar(dialog, value=self.link.get())
+        entry = ttk.Entry(panel, textvariable=link, width=46, font=self.text_font)
+        entry.pack(fill='x', pady=(5, 8))
+        ttk.Label(panel, textvariable=self.access_status, style='Muted.TLabel', width=1).pack(fill='x')
+        actions = ttk.Frame(panel)
+        actions.pack(fill='x', pady=(8, 0))
+
+        def connect_link():
+            if self.busy:
+                return
+            value = link.get().strip()
+            try:
+                spreadsheet_id(value)
+            except ValueError as exc:
+                messagebox.showerror('Google Sheets', str(exc), parent=dialog)
+                return
+            self.link.set(value)
+            self.save_config()
+            dialog.destroy()
+            self.check_access()
+
+        self.btn(actions, 'Kết nối', connect_link, accent=True, side='right', locked=False)
+        self.btn(actions, 'Đóng', dialog.destroy, side='right', locked=False)
+        self.btn(actions, 'Mở trên trình duyệt', lambda: self.open_sheet(link.get()), locked=False)
+        entry.bind('<Return>', lambda _: connect_link())
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        dialog.grab_set()
+        entry.focus_set()
+        entry.selection_range(0, 'end')
 
     def show_account(self):
         dialog = tk.Toplevel(self)
@@ -436,94 +478,128 @@ class App(ProjectUI, tk.Tk):
         dialog.grab_set()
         entry.focus_set()
 
-    def make_files_tab(self, parent):
+    def make_files_pane(self, parent):
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(1, weight=1)
-        bar = ttk.Frame(parent)
-        bar.grid(row=0, column=0, sticky='ew', pady=(0, 6))
-        bar.columnconfigure(1, weight=1)
-        ttk.Label(bar, text='Tìm tệp').grid(row=0, column=0, sticky='w', padx=(0, 6))
-        self.search_entry = ttk.Entry(bar, textvariable=self.query, width=8, font=self.text_font)
-        self.search_entry.grid(row=0, column=1, sticky='ew', padx=(0, 10))
-        self.search_entry.bind('<Return>', lambda _: self.filter_files())
-        ttk.Label(bar, text='Lọc').grid(row=0, column=2, sticky='w', padx=(0, 6))
-        ttk.Combobox(bar, textvariable=self.filter, values=FILTERS, state='readonly', width=14, font=self.text_font).grid(
-            row=0, column=3, sticky='ew', padx=(0, 10))
-        self.btn(bar, 'Chọn kết quả', self.select_all, grid=(0, 4), locked=False)
-        self.btn(bar, 'Bỏ chọn', self.clear_selection, grid=(0, 5), locked=False)
-        self.btn(bar, 'Xuất CSV', self.export_csv, grid=(0, 6))
+        parent.rowconfigure(0, minsize=39)
+        parent.rowconfigure(3, weight=1)
+        header = ttk.Frame(parent, style='PaneHeader.TFrame', padding=(8, 4))
+        header.grid(row=0, column=0, sticky='ew')
+        ttk.Label(header, text='Tệp Excel', style='PaneTitle.TLabel').pack(side='left')
+        _, options = self.action_menu(header, 'Tùy chọn', side='right')
+        options.add_command(label='Chọn kết quả', command=self.select_all, accelerator='Ctrl+A')
+        options.add_command(label='Bỏ chọn', command=self.clear_selection)
+        options.add_command(label='Xuất CSV…', command=self.export_csv)
+        options.add_separator()
+        options.add_checkbutton(label='Gồm thư mục con', variable=self.recursive)
+        options.add_checkbutton(label='Mọi tab hiển thị', variable=self.all_tabs)
+        ttk.Label(parent, textvariable=self.folder, width=1, style='PaneMeta.TLabel', padding=(8, 1)).grid(
+            row=1, column=0, sticky='ew')
 
-        self.tree = self.table(parent, 1, [
-            ('n', 'STT', 55), ('file', 'Tên tệp Excel', 230), ('target', 'Tab đích', 200),
-            ('status', 'Trạng thái', 124), ('history', 'Lịch sử tải lên', 230), ('detail', 'Chi tiết', 238)])
+        bar = ttk.Frame(parent, padding=(7, 4))
+        bar.grid(row=2, column=0, sticky='ew')
+        bar.columnconfigure(1, weight=1)
+        ttk.Label(bar, text='Tìm tệp').grid(row=0, column=0, sticky='w', padx=(0, 5))
+        self.search_entry = ttk.Entry(bar, textvariable=self.query, width=5, font=self.text_font)
+        self.search_entry.grid(row=0, column=1, sticky='ew', padx=(0, 7))
+        self.search_entry.bind('<Return>', lambda _: self.filter_files())
+        ttk.Combobox(bar, textvariable=self.filter, values=FILTERS, state='readonly', width=13, font=self.text_font).grid(
+            row=0, column=2, sticky='e')
+
+        self.tree = self.table(parent, 3, [
+            ('n', 'STT', 43), ('file', 'Tên tệp', 164), ('status', 'Trạng thái', 104),
+            ('target', 'Tab đích', 150), ('detail', 'Chi tiết', 230)])
         for name, color in (
-            ('Chưa có', '#EAF6EF'), ('Đã có', '#F0F3F6'), ('Có một phần', '#FFF2DA'),
-            ('Trùng nội bộ', '#FCE8E8'), ('Lỗi file', '#FCE8E8'), ('Chưa đối chiếu', '#F8F7F1'),
+            ('Chưa có', '#E9F5EE'), ('Đã có', '#EEF4F9'), ('Có một phần', '#FBF1DF'),
+            ('Trùng nội bộ', '#F8EAEA'), ('Lỗi file', '#F8EAEA'), ('Chưa đối chiếu', '#F7F5EF'),
         ):
             self.tree.tag_configure(name, background=color)
         self.tree.bind('<<TreeviewSelect>>', self.selection_changed)
         self.tree.bind('<Control-a>', lambda _: (self.select_all(), 'break')[1])
         self.tree.bind('<Double-1>', self.details)
         self.empty_files = ttk.Label(self.tree, style='Muted.TLabel', justify='center', padding=6)
-        ttk.Label(parent, textvariable=self.summary, style='Muted.TLabel').grid(
-            row=2, column=0, sticky='ew', pady=(4, 5))
+        self.tree.bind('<Configure>', lambda e: self.empty_files.configure(wraplength=max(1, e.width - 32)), add='+')
+        ttk.Label(parent, textvariable=self.summary, style='PaneMeta.TLabel', width=1, padding=(8, 4)).grid(
+            row=4, column=0, sticky='ew')
 
-        actions = ttk.Frame(parent, style='Card.TFrame', padding=(7, 4))
-        actions.grid(row=3, column=0, sticky='ew')
-        actions.columnconfigure(2, weight=1)
+        actions = ttk.Frame(parent, padding=(7, 4))
+        actions.grid(row=5, column=0, sticky='ew')
+        actions.columnconfigure(1, weight=1)
         ttk.Label(actions, text='Khi trùng tab').grid(row=0, column=0, padx=(0, 6))
         policy = ttk.Combobox(actions, textvariable=self.policy, values=list(POLICY_LABELS),
-                              state='readonly', width=17, font=self.text_font)
-        policy.grid(row=0, column=1, sticky='w')
+                              state='readonly', width=18, font=self.text_font)
+        policy.grid(row=0, column=1, sticky='ew')
         self.controls.append(policy)
-        self.upload_missing = self.btn(actions, '', lambda: self.start_upload(True), grid=(0, 3), locked=False)
-        self.upload_selected = self.btn(actions, '', lambda: self.start_upload(False), grid=(0, 4), accent=True, locked=False)
+        upload = ttk.Frame(actions)
+        upload.grid(row=1, column=0, columnspan=2, sticky='ew', pady=(3, 0))
+        self.upload_missing = self.btn(upload, '', lambda: self.start_upload(True), side='right', locked=False)
+        self.upload_selected = self.btn(upload, '', lambda: self.start_upload(False), side='right', accent=True, locked=False)
         self.upload_hint = tk.StringVar()
-        ttk.Label(actions, textvariable=self.upload_hint, style='Muted.TLabel', width=1).grid(
-            row=1, column=0, columnspan=5, sticky='ew', pady=(2, 0))
+        hint = ttk.Label(actions, textvariable=self.upload_hint, style='Muted.TLabel', width=1)
+        hint.grid(row=2, column=0, columnspan=2, sticky='ew', pady=(2, 0))
+        actions.bind('<Configure>', lambda e: hint.configure(wraplength=max(1, e.width - 14)))
         self.policy.trace_add('write', lambda *_: self.update_buttons())
 
     def focus_search(self, _event):
-        self.notebook.select(self.files_tab)
+        if self.workspace_mode == 'sheets':
+            self.choose_workspace_view('both')
+        else:
+            self.show_workspace()
         self.search_entry.focus_set()
         self.search_entry.select_range(0, 'end')
         return 'break'
 
-    def make_remote_tab(self, parent):
+    def make_sheets_pane(self, parent):
         parent.columnconfigure(0, weight=1)
-        parent.rowconfigure(1, weight=1)
-        settings = ttk.Frame(parent)
-        settings.grid(row=0, column=0, sticky='ew', pady=(0, 6))
-        self.manage_bar(settings)
+        parent.rowconfigure(0, minsize=39)
+        parent.rowconfigure(3, weight=1)
+        header = ttk.Frame(parent, style='Sheets.PaneHeader.TFrame', padding=(8, 4))
+        header.grid(row=0, column=0, sticky='ew')
+        ttk.Label(header, text='Google Sheets', style='Sheets.PaneTitle.TLabel').pack(side='left')
+        self.project_bar(header)
+        ttk.Label(parent, textvariable=self.access_status, width=1, style='Sheets.PaneMeta.TLabel', padding=(8, 1)).grid(
+            row=1, column=0, sticky='ew')
+        settings = ttk.Frame(parent, padding=(7, 4))
+        settings.grid(row=2, column=0, sticky='ew')
         self.remote_query = tk.StringVar()
         self.remote_count = tk.StringVar()
-        self.sheet_names = tk.StringVar()
         tools = ttk.Frame(settings)
-        tools.pack(fill='x', pady=(4, 0))
-        ttk.Label(tools, text='Tìm tab').pack(side='left', padx=(0, 6))
-        search = ttk.Entry(tools, textvariable=self.remote_query, width=10, font=self.text_font)
-        search.pack(side='left', expand=True, fill='x', padx=(0, 6))
+        tools.pack(fill='x')
+        tools.columnconfigure(1, weight=1)
+        ttk.Label(tools, text='Tìm tab').grid(row=0, column=0, padx=(0, 5))
+        search = ttk.Entry(tools, textvariable=self.remote_query, width=1, font=self.text_font)
+        search.grid(row=0, column=1, sticky='ew', padx=(0, 5))
         search.bind('<Return>', lambda _: self.filter_remote())
-        ttk.Label(tools, textvariable=self.remote_count, style='Muted.TLabel').pack(side='left')
-        self.utility_bar(tools)
-        self.read_controls.append(self.btn(tools, 'Tên tab…', self.show_sheet_names, side='right'))
-        self.manage_controls.append(self.btn(tools, 'Xóa tab…', self.delete_remote_sheets, side='right'))
+        ttk.Label(tools, textvariable=self.remote_count, style='Muted.TLabel').grid(row=0, column=2)
+        self.sheet_names_button = self.btn(tools, 'Tên tab…', self.show_sheet_names, grid=(0, 3))
+        self.utility_bar(tools, grid=(0, 4))
+
+        scope_bar = ttk.Frame(parent, style='Sheets.PaneHeader.TFrame', padding=(7, 4))
+        scope_bar.grid(row=4, column=0, sticky='ew')
+        panel = self.manage_panel = ttk.Frame(parent, style='Card.TFrame', padding=(7, 4))
+        self.manage_bar(panel, scope_bar)
         self.stats = tk.StringVar(value='Chưa đếm dòng')
-        ttk.Label(settings, textvariable=self.stats, style='Muted.TLabel').pack(anchor='w')
-        self.remote_tree = self.table(parent, 1, [
-            ('n', 'STT', 55), ('name', 'Tên tab', 340), ('gid', 'GID', 120),
-            ('state', 'Hiển thị', 100), ('size', 'Kích thước lưới', 150), ('rows', 'Số dòng', 92)])
+        ttk.Label(scope_bar, textvariable=self.stats, style='Sheets.PaneMeta.TLabel', width=1).pack(
+            side='left', fill='x', expand=True)
+
+        self.manage_toggle = self.btn(scope_bar, 'Quản lý tab…', self.toggle_sheet_management,
+                                      side='right', locked=False)
+        self.remote_tree = self.table(parent, 3, [
+            ('n', 'STT', 43), ('name', 'Tên tab', 181), ('state', 'Hiển thị', 74),
+            ('rows', 'Số dòng', 69), ('gid', 'GID', 115), ('size', 'Kích thước lưới', 134)])
+        self.remote_tree.tag_configure('alternate', background='#F3F8FB')
+        self.remote_tree.tag_configure('hidden', background='#EEF2F5', foreground=MUTED)
         self.remote_query.trace_add('write', lambda *_: self.schedule_search(self.remote_tree, self.filter_remote))
         self.remote_tree.bind('<F2>', lambda _: self.rename_tab())
         self.remote_tree.bind('<Double-1>', self.open_remote_tab)
         self.remote_tree.bind('<Control-a>', lambda _: (self.remote_tree.selection_set(
             self.remote_tree.get_children()), 'break')[1])
-        self.empty_remote = ttk.Label(self.remote_tree, text='Kiểm tra quyền truy cập để xem các tab.',
-                                      style='Muted.TLabel', padding=6)
+        self.empty_remote = ttk.Label(self.remote_tree, style='Muted.TLabel', justify='center', padding=6)
+        self.remote_tree.bind('<Configure>', lambda e: self.empty_remote.configure(
+            wraplength=max(1, e.width - 32)), add='+')
         self.render_remote()
 
-        actions = ttk.Frame(parent)
-        actions.grid(row=2, column=0, sticky='ew', pady=(6, 0))
+        actions = ttk.Frame(panel)
+        actions.pack(side='bottom', fill='x', pady=(4, 0))
         for label, command in (
             ('Xuất báo cáo', self.export_manage_report), ('Chạy lại lỗi', self.retry_manage),
             ('Tiếp tục', self.resume_manage),
@@ -532,7 +608,17 @@ class App(ProjectUI, tk.Tk):
         self.manage_controls.append(self.btn(actions, 'Xem trước', lambda: self.start_manage(True)))
         self.manage_controls.append(self.btn(actions, 'Thực thi…', lambda: self.start_manage(False), accent=True))
 
-    def manage_bar(self, parent):
+    def toggle_sheet_management(self):
+        if self.manage_panel.winfo_manager():
+            self.choose_workspace_view(self.view_before_management)
+        else:
+            self.view_before_management = self.workspace_mode
+            self.show_workspace('sheets')
+            self.manage_panel.grid(row=5, column=0, sticky='ew', padx=7, pady=(0, 5))
+            self.manage_toggle.configure(text='Về bảng đối chiếu' if self.view_before_management == 'both'
+                                         else 'Thu gọn quản lý')
+
+    def manage_bar(self, parent, scope_bar):
         self.scope = tk.StringVar(value='Tab hồ sơ dạng số')
         self.mode = tk.StringVar(value='Chuẩn hóa form')
         self.widths = tk.StringVar(value=','.join(map(str, WIDTHS)))
@@ -545,17 +631,19 @@ class App(ProjectUI, tk.Tk):
 
         bar = ttk.Frame(parent)
         bar.pack(fill='x')
-        for label, variable, values in (
-            ('Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Điền nội dung',
-                                    'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
-            ('Phạm vi', self.scope, ('Tab hồ sơ dạng số', 'Tab đã chọn', 'Tất cả tab')),
+        for row, label, variable, values in (
+            (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Điền nội dung',
+                                         'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
+            (scope_bar, 'Phạm vi', self.scope, ('Tab hồ sơ dạng số', 'Tab đã chọn', 'Tất cả tab')),
         ):
-            ttk.Label(bar, text=label).pack(side='left')
-            select = ttk.Combobox(bar, textvariable=variable, values=values, state='readonly',
-                                  width=19, font=self.text_font)
-            select.pack(side='left', padx=(6, 12))
+            label_style = 'Sheets.PaneMeta.TLabel' if row is scope_bar else 'TLabel'
+            ttk.Label(row, text=label, style=label_style).pack(side='left')
+            select = ttk.Combobox(row, textvariable=variable, values=values, state='readonly',
+                                  width=16 if row is scope_bar else 20, font=self.text_font)
+            select.pack(side='left', padx=(5, 6))
             self.controls.append(select)
         self.manage_controls.append(self.btn(bar, 'Đổi tên tab…', self.rename_tab, side='right'))
+        self.manage_controls.append(self.btn(bar, 'Xóa tab…', self.delete_remote_sheets, side='right'))
 
         form = ttk.Frame(parent)
         template = ttk.Frame(parent)
@@ -713,12 +801,6 @@ class App(ProjectUI, tk.Tk):
             except ValueError as exc:
                 messagebox.showerror('Đổi tên', str(exc), parent=self)
 
-    def ent(self,parent,var,r,c):
-        entry = ttk.Entry(parent, textvariable=var, width=12, font=self.text_font)
-        entry.grid(row=r, column=c, sticky='ew', pady=3)
-        self.controls.append(entry)
-        return entry
-
     def btn(self,parent,text,cmd,grid=None,side=None,accent=False,locked=True):
         b=ttk.Button(parent,text=text,command=cmd,style='Accent.TButton' if accent else 'TButton')
         if grid: b.grid(row=grid[0],column=grid[1],padx=3,pady=2,sticky='ew')
@@ -726,15 +808,16 @@ class App(ProjectUI, tk.Tk):
         if locked: self.controls.append(b)
         return b
 
-    def action_menu(self, parent, label, side='left', grid=None):
-        button = ttk.Menubutton(parent, text=label)
+    def action_menu(self, parent, label, side='left', grid=None, locked=True):
+        button = ttk.Menubutton(parent, text=label, width=0)
         menu = tk.Menu(button, tearoff=False)
         button.configure(menu=menu)
         if grid:
             button.grid(row=grid[0], column=grid[1], padx=3, pady=2, sticky='ew')
         else:
             button.pack(side=side, padx=3, pady=2)
-        self.controls.append(button)
+        if locked:
+            self.controls.append(button)
         return button, menu
 
     def table(self, parent, row, columns, selectmode='extended'):
@@ -746,8 +829,8 @@ class App(ProjectUI, tk.Tk):
                             selectmode=selectmode, height=4)
         measurements = []
         for name, label, width in columns:
-            fixed = name in ('n', 'gid', 'status', 'state')
-            anchor = 'center' if name in ('n', 'gid', 'state') else 'w'
+            fixed = name in ('n', 'gid', 'status', 'state', 'rows')
+            anchor = 'center' if name in ('n', 'gid', 'state', 'rows') else 'w'
             minimum = width if fixed else 75
             tree.heading(name, text=label, anchor=anchor)
             tree.column(name, width=width, minwidth=minimum, stretch=not fixed, anchor=anchor)
@@ -786,6 +869,7 @@ class App(ProjectUI, tk.Tk):
                 and (policy != 'skip' or self.entries[i].status == 'Chưa có')]
 
     def update_buttons(self):
+        self.status_light.configure(style='Busy.TLabel' if self.busy else 'Ready.TLabel')
         chosen = len(self.upload_candidates())
         missing = self.file_stats['Chưa có']
         ready = not self.busy and self.service and self.editable and self.scan_state == self.current_scan()
@@ -797,9 +881,9 @@ class App(ProjectUI, tk.Tk):
             if not self.folder.get().strip():
                 hint = 'Chọn thư mục Excel, rồi bấm Quét và đối chiếu.'
             elif not self.service:
-                hint = 'Mở Tài khoản Google để đăng nhập và tải tệp lên.'
+                hint = 'Mở Tài khoản… để đăng nhập và tải tệp lên.'
             elif not self.link.get().strip():
-                hint = 'Dán link Google Sheets để chọn trang tính đích.'
+                hint = 'Bấm Google Sheets… để chọn trang tính đích.'
             elif self.scan_state != self.current_scan():
                 hint = 'Bấm Quét và đối chiếu để cập nhật danh sách.'
             else:
@@ -820,6 +904,8 @@ class App(ProjectUI, tk.Tk):
             button.configure(state='normal' if can_manage else 'disabled')
         for button in self.read_controls:
             button.configure(state='normal' if self.sid and not self.busy else 'disabled')
+        can_list_names = not self.busy and self.service and self.link.get().strip()
+        self.sheet_names_button.configure(state='normal' if can_list_names else 'disabled')
         self.update_project_buttons()
 
     def choose_credentials(self, parent=None):
@@ -830,9 +916,12 @@ class App(ProjectUI, tk.Tk):
         p = filedialog.askdirectory(parent=self, title='Chọn thư mục chứa tệp Excel',
                                     initialdir=self.folder.get() or str(Path.home()))
         if p: self.folder.set(p)
-    def open_sheet(self):
-        try: webbrowser.open('https://docs.google.com/spreadsheets/d/'+spreadsheet_id(self.link.get())+'/edit')
-        except Exception as e: messagebox.showerror('Link',str(e))
+    def open_sheet(self, link=None):
+        try:
+            sid = spreadsheet_id(self.link.get() if link is None else link)
+            webbrowser.open(f'https://docs.google.com/spreadsheets/d/{sid}/edit')
+        except (ValueError, OSError, webbrowser.Error) as exc:
+            messagebox.showerror('Link', str(exc), parent=self)
     def open_remote_tab(self,event):
         iid=self.remote_tree.identify_row(event.y)
         if iid and self.sid: webbrowser.open(f'https://docs.google.com/spreadsheets/d/{self.sid}/edit#gid={iid}')
@@ -1003,8 +1092,6 @@ class App(ProjectUI, tk.Tk):
         name, tabs, editable, reason = access
         changed = self.sid != sid or self.remote != tabs
         previous = self.access_snapshot
-        if changed:
-            self.observe_project(sid, tabs.values())
         self.access_snapshot = (sid, name, editable, reason)
         self.sid, self.remote, self.editable = sid, tabs, editable
         status = f'{name} | {reason} | {len(tabs)} tab'
@@ -1072,7 +1159,10 @@ class App(ProjectUI, tk.Tk):
             self.reclassify(bool(access))
             self.add_log(f'Quét {len(self.entries)} file Excel.')
             if show_files and self.notebook.select() == origin:
-                self.notebook.select(self.files_tab)
+                if self.workspace_mode == 'sheets':
+                    self.choose_workspace_view('both')
+                else:
+                    self.show_workspace()
         self.launch(work,done,'Đang quét Excel và đối chiếu…')
     def reclassify(self, online):
         self.entries_online = online
@@ -1080,8 +1170,6 @@ class App(ProjectUI, tk.Tk):
         self.render_files()
 
     def render_files(self):
-        self.refresh_history_summary()
-        counts, latest = self.history_summary
         rows = {}
         self.file_index = {}
         self.file_stats = Counter()
@@ -1090,12 +1178,7 @@ class App(ProjectUI, tk.Tk):
             targets = ', '.join(target for _, target in entry.targets)
             self.file_stats[entry.status] += 1
             self.file_index[iid] = (entry.status, f'{entry.path} {targets} {entry.detail}'.casefold())
-            filename = entry.path.name.casefold()
-            count = counts.get(filename, 0)
-            past = f'{count} lượt thành công' if count else 'Chưa có lượt thành công'
-            if filename in latest:
-                past += ' | ' + latest[filename]
-            values = (i + 1, entry.path.name, targets, entry.status, past if self.sid else '—', entry.detail)
+            values = (i + 1, entry.path.name, entry.status, targets, entry.detail)
             rows[iid] = (values, (entry.status,))
         self.table_rows[self.tree].replace(rows)
         self.filter_files()
@@ -1140,8 +1223,10 @@ class App(ProjectUI, tk.Tk):
                 text = 'Không có tệp khớp tìm kiếm hoặc bộ lọc.'
             elif self.local_scan is not None and not stale:
                 text = 'Không tìm thấy tệp .xlsx, .xlsm hoặc .xls trong thư mục.'
+            elif self.folder.get().strip():
+                text = 'Bấm Quét và đối chiếu để đọc các tệp Excel.'
             else:
-                text = 'Chưa có danh sách tệp Excel'
+                text = 'Chọn thư mục Excel để bắt đầu.'
             self.empty_files.configure(text=text)
             self.empty_files.place(relx=0.5, rely=0.56, anchor='center')
 
@@ -1161,40 +1246,8 @@ class App(ProjectUI, tk.Tk):
         else:
             self.summary.set('')
         self.update_buttons()
-    def refresh_history_summary(self):
-        if self.history_summary_sid != self.sid:
-            self.history_summary = self.history.summaries(self.sid) if self.sid else ({}, {})
-            self.history_summary_sid = self.sid
-            self.upload_history_dirty = True
-
-    def invalidate_upload_history(self):
-        self.history_summary_sid = None
-        self.upload_history_dirty = True
-        self.render_histories()
-
-    def render_active_tab(self, event=None):
-        if self.notebook.select() == str(self.project_tab):
-            self.setup_area.grid_remove()
-        elif not self.setup_area.winfo_manager():
-            self.setup_area.grid()
-        self.load_catalog_if_visible()
-        self.render_histories()
-
-    def render_histories(self):
-        if self.upload_history_dirty and self.notebook.select() == str(self.upload_history_tab):
-            labels = {value: label for label, value in POLICY_LABELS.items()} | {'delete': 'Xóa tab'}
-            events = self.history.rows(self.sid) if self.sid else ()
-            rows = {str(i): ((at, account, file, target, labels.get(policy, policy), status, detail), ())
-                    for i, (at, account, file, target, policy, status, detail) in enumerate(events)}
-            table = self.table_rows[self.history_tree]
-            table.replace(rows)
-            table.show(rows)
-            self.upload_history_dirty = False
-        self.render_project_history()
-
     def render_remote(self):
         tabs = sorted(self.remote.values(), key=lambda tab: tab.get('index', 0))
-        self.sheet_names.set(', '.join(tab['title'] for tab in tabs))
         counts = self.project.data['counts'] if self.project and self.project.root.name == self.sid else {}
         rows = {}
         self.remote_index = {}
@@ -1203,13 +1256,12 @@ class App(ProjectUI, tk.Tk):
             grid = tab.get('gridProperties', {})
             size = f'{grid.get("rowCount", "?")} × {grid.get("columnCount", "?")}'
             self.remote_index[gid] = tab['title'].casefold()
-            rows[gid] = ((n, tab['title'], gid, 'Ẩn' if tab.get('hidden') else 'Có', size, counts.get(gid, '—')), ())
+            hidden = tab.get('hidden', False)
+            values = (n, tab['title'], 'Ẩn' if hidden else 'Có', counts.get(gid, '—'), gid, size)
+            tags = ('hidden',) if hidden else ('alternate',) if n % 2 == 0 else ()
+            rows[gid] = (values, tags)
         self.table_rows[self.remote_tree].replace(rows)
         self.filter_remote()
-        if hasattr(self, 'upload_history_tab') and self.history_summary_sid != self.sid:
-            self.upload_history_dirty = True
-            self.render_histories()
-        self.render_catalog()
 
     def filter_remote(self):
         self.cancel_view(self.filter_remote)
@@ -1220,21 +1272,92 @@ class App(ProjectUI, tk.Tk):
         if table.visible:
             self.empty_remote.place_forget()
         else:
-            message = 'Không tìm thấy tab.' if self.remote_index else 'Kiểm tra quyền truy cập để xem các tab.'
+            message = ('Không tìm thấy tab.' if self.remote_index
+                       else 'Bấm Google Sheets… để nhập link và kết nối.')
             self.empty_remote.configure(text=message)
             self.empty_remote.place(relx=0.5, rely=0.56, anchor='center')
 
     def show_sheet_names(self):
-        dialog=tk.Toplevel(self)
-        dialog.title('Liệt kê danh sách sheet')
-        dialog.geometry('800x160'); dialog.transient(self)
-        frame=ttk.Frame(dialog,padding=12); frame.pack(fill='both',expand=True)
-        ttk.Label(frame,text=f'Toàn bộ {len(self.remote)} sheet theo thứ tự trên trang tính (gồm sheet ẩn):').pack(anchor='w')
-        entry=ttk.Entry(frame,textvariable=self.sheet_names,state='readonly')
-        entry.pack(fill='x',pady=10)
-        ttk.Button(frame,text='Sao chép danh sách',command=self.copy_sheet_names).pack(side='left')
-        ttk.Button(frame,text='Đóng',command=dialog.destroy).pack(side='right')
-        entry.focus_set(); entry.selection_range(0,'end')
+        if self.busy or not self.service:
+            return
+        try:
+            sid = spreadsheet_id(self.link.get())
+        except ValueError as exc:
+            messagebox.showerror('Tên tab', str(exc), parent=self)
+            return
+        service = self.service
+        self.launch(lambda: service.metadata(sid), self.open_sheet_names, 'Đang lấy tên các tab…')
+
+    def open_sheet_names(self, result):
+        name, tabs = result
+        titles = [tab['title'] for tab in sorted(tabs.values(), key=lambda tab: tab.get('index', 0))]
+        if not titles:
+            messagebox.showinfo('Tên tab', 'Trang tính không có tab nào.', parent=self)
+            return
+
+        dialog = tk.Toplevel(self)
+        dialog.title(f'Tên tab — {name}')
+        dialog.geometry('620x340')
+        dialog.minsize(380, 230)
+        dialog.transient(self)
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        frame = ttk.Frame(dialog, padding=12)
+        frame.pack(fill='both', expand=True)
+        options = ttk.Frame(frame)
+        options.pack(fill='x', pady=(0, 8))
+
+        separator = tk.StringVar(dialog, value=', ')
+        status = tk.StringVar(dialog)
+        body = ttk.Frame(frame)
+        body.pack(fill='both', expand=True)
+        body.columnconfigure(0, weight=1)
+        body.rowconfigure(0, weight=1)
+        preview = tk.Text(body, wrap='none', font=self.text_font, width=1, height=1, state='disabled')
+        vertical = ttk.Scrollbar(body, orient='vertical', command=preview.yview)
+        horizontal = ttk.Scrollbar(body, orient='horizontal', command=preview.xview)
+        preview.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
+        preview.grid(row=0, column=0, sticky='nsew')
+        vertical.grid(row=0, column=1, sticky='ns')
+        horizontal.grid(row=1, column=0, sticky='ew')
+
+        def output():
+            return f'{separator.get().join(titles)}\nTổng {len(titles)} file'
+
+        def update_preview():
+            preview.configure(state='normal')
+            preview.delete('1.0', 'end')
+            preview.insert('1.0', output())
+            preview.configure(state='disabled')
+            status.set('')
+
+        def copy():
+            self.clipboard_clear()
+            self.clipboard_append(output())
+            status.set('Đã sao chép danh sách.')
+
+        def save():
+            path = filedialog.asksaveasfilename(parent=dialog, defaultextension='.txt',
+                                               initialfile='ten_tab.txt', filetypes=[('Tệp văn bản', '*.txt')])
+            if not path:
+                return
+            try:
+                Path(path).write_text(output(), encoding='utf-8', newline='\n')
+            except OSError as exc:
+                messagebox.showerror('Xuất TXT', str(exc), parent=dialog)
+            else:
+                status.set('Đã lưu tệp TXT.')
+
+        for label, value in (('Liệt kê một dòng', ', '), ('Liệt kê theo hàng', '\n')):
+            ttk.Radiobutton(options, text=label, variable=separator, value=value,
+                            command=update_preview).pack(side='left', padx=(0, 12))
+        actions = ttk.Frame(frame)
+        actions.pack(fill='x', pady=(8, 0))
+        ttk.Button(actions, text='Sao chép', command=copy).pack(side='left')
+        ttk.Button(actions, text='Xuất TXT…', command=save).pack(side='left', padx=6)
+        ttk.Button(actions, text='Đóng', command=dialog.destroy).pack(side='right')
+        ttk.Label(frame, textvariable=status, style='Muted.TLabel').pack(anchor='w')
+        update_preview()
+        dialog.grab_set()
 
     def delete_remote_sheets(self):
         if self.busy or not self.sid or not self.editable: return
@@ -1247,16 +1370,13 @@ class App(ProjectUI, tk.Tk):
             messagebox.showerror('Xóa sheet','Phải giữ lại ít nhất một sheet hiển thị.',parent=self); return
         names='\n'.join(p['title'] for p in tabs)
         if not messagebox.askyesno('Xác nhận XÓA sheet',f'Trang tính: {self.sid}\nXóa vĩnh viễn {len(tabs)} sheet:\n{names}\n\nDữ liệu trên các sheet này sẽ bị xóa. Tiếp tục?',parent=self): return
-        sid=self.sid; service=self.service; account=self.account
+        sid=self.sid; service=self.service
         def work():
-            ids=[self.history.add(sid,account,'',p['title'],'delete','Đang xử lý / chưa xác nhận') for p in tabs]
             try:
                 service.delete_sheets(sid,tabs)
             except Exception as exc:
-                for event in ids: self.history.finish(event,'Chưa xác nhận',str(exc))
                 self.log('Xóa sheet chưa hoàn tất: '+str(exc))
             else:
-                for event in ids: self.history.finish(event,'Đã xóa')
                 self.log(f'Đã xóa {len(tabs)} sheet: '+', '.join(p['title'] for p in tabs))
             try:
                 return service.access(sid)
@@ -1264,7 +1384,6 @@ class App(ProjectUI, tk.Tk):
                 self.log('Không cập nhật được danh sách sau khi xóa: ' + str(exc))
                 return None
         def done(access):
-            self.invalidate_upload_history()
             if access:
                 self.apply_access(sid, access)
                 self.reclassify(True)
@@ -1272,15 +1391,6 @@ class App(ProjectUI, tk.Tk):
                 self.mark_sync_error()
                 self.render_files()
         self.launch(work,done,'Đang xóa sheet…')
-
-    def copy_sheet_names(self):
-        text=self.sheet_names.get()
-        if not text:
-            messagebox.showinfo('Danh sách sheet','Chưa có danh sách sheet. Hãy nhập link và bấm Kiểm tra quyền.',parent=self)
-            return
-        self.clipboard_clear()
-        self.clipboard_append(text)
-        self.progress_text.set(f'Đã sao chép tên {len(self.remote)} sheet.')
 
     def details(self,event):
         iid=self.tree.identify_row(event.y)
@@ -1318,14 +1428,14 @@ class App(ProjectUI, tk.Tk):
             parent=self,
         ):
             return
-        sid=self.sid; service=self.service; account=self.account; self.editable=False
+        sid=self.sid; service=self.service; self.editable=False
         def work():
             ok=skip=errors=processed=0; total=len(chosen)
             for i,e in enumerate(chosen):
                 if self.stop.is_set(): break
                 self.events.put(('progress',(i,total,f'{i+1}/{total}: {e.path.name}'))); self.log(f'[{i+1}/{total}] {e.path.name}')
                 try:
-                    a,b,c=service.upload(sid,e,policy,self.log,self.history,account); ok+=a; skip+=b; errors+=bool(c)
+                    a,b,c=service.upload(sid,e,policy,self.log); ok+=a; skip+=b; errors+=bool(c)
                     if c: self.log('  Có lỗi/cảnh báo; kiểm tra trước khi chạy lại.')
                 except Exception as exc: errors+=1; self.log('  ! '+str(exc))
                 processed+=1; self.events.put(('progress',(processed,total,f'Đã xử lý {processed}/{total} file')))
@@ -1334,7 +1444,6 @@ class App(ProjectUI, tk.Tk):
             return ok,skip,errors,processed,total,access,err
         def done(result):
             ok,skip,errors,processed,total,access,err=result
-            self.invalidate_upload_history()
             if access:
                 self.apply_access(sid, access)
                 self.reclassify(True)
