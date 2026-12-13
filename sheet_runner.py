@@ -3,6 +3,7 @@ import json
 import time
 from pathlib import Path
 from datetime import datetime
+from platform_support import private_write
 from sheet_ops import (Plan, plan_form, plan_scan, plan_fill, header_match, row_has, unfreeze, sort_requests, REPORT)
 
 
@@ -81,7 +82,7 @@ class SheetRunner:
         path=Path(path)
         def save():
             if preview: return
-            tmp=path.with_suffix('.tmp'); tmp.write_text(json.dumps(job,ensure_ascii=False,indent=2),encoding='utf-8'); tmp.replace(path)
+            private_write(path, json.dumps(job,ensure_ascii=False,indent=2))
         def result(p, state=None):
             job['results'][str(p.id)]={'name':p.name,'status':state or p.status,'detail':p.detail}
             self.log(f'{state or p.status} | {p.name} | {p.detail}')

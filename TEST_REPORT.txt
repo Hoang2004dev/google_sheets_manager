@@ -1,0 +1,19 @@
+Excel Sheets Manager 2.1.1 - Linux migration
+Source: google_sheets_manager-main.zip (bd322425c473e44664da80f0c038338eb0a96ab2)
+
+Baseline: 30/30 pytest tests passed on Linux/Xvfb.
+Updated: 35/35 pytest tests passed on Linux/Xvfb (Python 3.13.5, Tk 8.6).
+Python syntax: compileall passed.
+Bash syntax: all six .sh scripts passed bash -n.
+GUI: actual Tkinter launch, Excel and management tabs visually checked at 1000x650.
+
+New checks: XDG path, private/atomic writes, relative XDG fallback, desktop
+launcher with spaces and percent character, xdg-open invocation, Office lock files.
+The original 30 tests are retained.
+
+Not tested: installation of dependencies via apt/pip on a real Mint machine,
+Google OAuth/Drive/Sheets live operations, actual menu launch through Cinnamon,
+PyInstaller Linux/Windows build, execution on Windows.
+The sandbox does not contain google-api-python-client, google-auth-oauthlib,
+xlrd or PyInstaller. Source tests mock API access and do not require live credentials.
+No user data or OAuth credentials are included.

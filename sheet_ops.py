@@ -222,7 +222,8 @@ def plan_scan(p, raw, shown):
         row=shown[r] if r<len(shown) else []; bad=set()
         if r>=4 and p['gridProperties']['columnCount']>=6 and not str(cell(shown,r,5)).strip(): bad.add(5); blanks+=1
         for c,x in enumerate(row):
-            if '[không rõ]' in unicodedata.normalize('NFC',str(x)).casefold(): bad.add(c); unknown+=1
+            text = ' '.join(unicodedata.normalize('NFC',str(x)).casefold().split())
+            if re.search(r'(?<!\w)không (?:rõ|có)(?!\w)', text): bad.add(c); unknown+=1
         marked+=len(bad); segments=[]
         for c in sorted(bad):
             if segments and segments[-1][1]==c: segments[-1]=(segments[-1][0],c+1)
@@ -232,5 +233,5 @@ def plan_scan(p, raw, shown):
             if (a,b) not in new: flush(a,b,start,r)
         opened=new
     for (a,b),start in opened.items(): flush(a,b,start,last)
-    if marked: req.append(color_tab(i,PURPLE))
-    return Plan(i,name,f'F trống {blanks}; [không rõ] {unknown}; ô đỏ {marked}',req)
+    if marked: req.append(color_tab(i,RED))
+    return Plan(i,name,f'F trống {blanks}; không rõ / không có {unknown}; ô đỏ {marked}',req)

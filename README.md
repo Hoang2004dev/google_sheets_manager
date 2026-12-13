@@ -1,13 +1,51 @@
-# Excel → Google Sheets Manager 2.1
+# Excel → Google Sheets Manager 2.3 — Linux + Windows
 
-Ứng dụng desktop Python/Tkinter, Windows 10/11. Đối chiếu file Excel cục bộ với tên tab trên một Google Sheets, đẩy có chọn lọc qua Google API. Không có máy chủ riêng, không thu mật khẩu Gmail, không cần đăng ký tài khoản app.
+Ứng dụng desktop Python/Tkinter cho Linux Mint/Ubuntu và Windows 10/11. Đối chiếu file Excel cục bộ với tên tab trên một Google Sheets, đẩy có chọn lọc qua Google API. Không có máy chủ riêng, không thu mật khẩu Gmail, không cần đăng ký tài khoản app.
 
 ## 1. Chạy app
 
-1. Giải nén toàn bộ ZIP vào thư mục bất kỳ, ví dụ `D:\TOOLS\ExcelSheetsManager`.
-2. Cài Python 3.11–3.13 (kèm Tcl/Tk; chọn Add Python to PATH). Nếu đã có Python thì không cần cài lại.
-3. Nhấp đúp `RUN.bat`. Lần đầu sẽ tự tạo `.venv` và tải thư viện qua Internet. Lần sau dùng lại môi trường đã tạo.
-4. Muốn tạo bản EXE không cần Python trên máy đích: chạy `BUILD_EXE.bat` trên Windows. Sau khi build, giữ **toàn bộ** thư mục `dist\ExcelSheetsManager`, chạy `ExcelSheetsManager.exe`. Bản này dùng PyInstaller onedir; không cần admin. Không đưa token/credentials vào gói phân phối.
+### Linux Mint (khuyến nghị Python hệ thống 3.12 trên Mint 22)
+
+Giải nén vào một thư mục ổn định, ví dụ `~/Projects/google_sheets_manager-linux`. Mở Terminal tại thư mục đó.
+
+Cài đặt lần đầu:
+
+```bash
+bash CAI_DAT_LINUX.sh
+```
+
+Script dùng apt để cài Python, Tcl/Tk, venv, xdg-utils, font và công cụ hỗ trợ build. Chỉ apt sử dụng sudo; các thư viện Python được cài vào `.venv-linux`, không sửa Python hệ thống. Cần Internet lần đầu. Dùng `/usr/bin/python3` mặc định để tương thích với `python3-tk`; có thể đặt `PYTHON_BIN` nếu dùng Python khác đã có Tk và venv. Không cần Node.js, Rust hoặc uv.
+
+Khởi chạy mỗi lần:
+
+```bash
+bash RUN.sh
+```
+
+Môi trường và dependency được tái sử dụng; chỉ cài lại khi requirements thay đổi hoặc thiếu thư viện. Nếu chuyển project từ máy khác, không sao chép venv giữa các hệ điều hành. Tạo lại `.venv-linux` nếu Python nền đã thay đổi hoặc venv cũ không còn hợp lệ.
+
+Thêm ứng dụng vào Menu Linux Mint (không cần sudo):
+
+```bash
+bash CAI_MENU.sh
+```
+
+Tìm **Excel Sheets Manager** trong Menu. Launcher trỏ đến thư mục project hiện tại; nếu di chuyển project, chạy lại `CAI_MENU.sh`. Nếu mở từ Menu không được, chạy `bash RUN.sh` trong Terminal để xem lỗi. Gỡ launcher bằng cách xóa `excel-sheets-manager.desktop` trong `${XDG_DATA_HOME:-$HOME/.local/share}/applications`.
+
+Đóng gói Linux tùy chọn (chạy trên máy Linux đích hoặc bản distro tương thích):
+
+```bash
+bash BUILD_LINUX.sh
+```
+
+Kết quả dự kiến: `dist-linux/ExcelSheetsManager/ExcelSheetsManager`. Giữ nguyên cả thư mục onedir để phân phối. Không phải file EXE, không yêu cầu Python riêng trên máy đích nếu build thành công, nhưng vẫn cần hệ điều hành/kiến trúc và thư viện hệ thống tương thích. Chưa thực hiện build PyInstaller trong môi trường tạo ZIP.
+
+### Windows 10/11
+
+1. Giải nén toàn bộ ZIP, ví dụ `D:\TOOLS\ExcelSheetsManager`.
+2. Cài Python 3.11–3.13 kèm Tcl/Tk và PATH nếu chưa có.
+3. Chạy `RUN.bat`. Môi trường Windows `.venv` tách biệt `.venv-linux`.
+4. Chạy `BUILD_EXE.bat` để tạo bản Windows; giữ toàn bộ `dist\ExcelSheetsManager`.
 
 ## 2. Tạo OAuth Client JSON (chỉ làm lần đầu)
 
@@ -18,29 +56,31 @@ Google bắt buộc ứng dụng dùng OAuth để truy cập Google Sheets riê
 3. Vào Google Auth Platform > Branding / Audience, thiết lập tên app, email hỗ trợ. Chọn External nếu tài khoản Gmail cá nhân. Với app ở chế độ Testing, thêm địa chỉ Gmail sẽ đăng nhập vào Test users. Nếu là Workspace, quản trị viên có thể hạn chế OAuth.
 4. Trong Data Access, cấu hình ba scope:
    - `https://www.googleapis.com/auth/spreadsheets` (đọc/ghi trang tính mà người dùng có quyền)
-   - `https://www.googleapis.com/auth/drive.metadata.readonly` (xem metadata/quyền của link nhập vào và nhận email tài khoản)
+   - `https://www.googleapis.com/auth/drive.readonly` (kiểm tra quyền và tải bản sao XLSX của bảng tính có quyền đọc)
    - `https://www.googleapis.com/auth/drive.file` (tạo, đọc và dọn file chuyển đổi do app tạo)
 5. Vào Clients > Create client > Application type: **Desktop app**. Tải JSON xuống. Không chọn Web application hay Service account.
-6. Trong app, chọn JSON, bấm Đăng nhập / khôi phục. Trình duyệt sẽ mở trang Google; chọn tài khoản và chấp thuận các scope. Không nhập mật khẩu trong app. Nếu Google cảnh báo chưa xác minh, kiểm tra đúng project cá nhân/test user; không cấp quyền cho app lạ. Google có thể yêu cầu xác minh nếu phân phối cho người dùng ngoài nhóm thử nghiệm.
-7. OAuth ở chế độ Testing có thể hết hạn refresh token sau 7 ngày; đăng nhập lại khi cần.
+6. Trong app, mở **Tài khoản Google**, chọn tệp JSON rồi bấm **Đăng nhập**. Khi trình duyệt mở trang Google, chọn tài khoản và chấp thuận các scope. Không nhập mật khẩu trong app. Nếu Google cảnh báo chưa xác minh, kiểm tra đúng project cá nhân và tài khoản thử nghiệm. Không cấp quyền cho app lạ. Google có thể yêu cầu xác minh nếu phân phối cho người dùng ngoài nhóm thử nghiệm.
+7. Khi cập nhật từ bản 2.1.1, phiên cũ sẽ cần cấp quyền đọc Drive để hỗ trợ sao lưu. Ứng dụng phục hồi phiên đã lưu nếu còn tệp OAuth JSON. OAuth ở chế độ Testing có thể hết hạn refresh token sau 7 ngày; đăng nhập lại khi cần.
 
 Hướng dẫn chính thức: https://developers.google.com/workspace/sheets/api/quickstart/python
 
 ## 3. Sử dụng hằng ngày
 
+- Dùng menu **Cỡ** ở góc trên bên phải để phóng to hoặc thu nhỏ giao diện. **Tự động theo cửa sổ** điều chỉnh cỡ chữ theo màn hình và kích thước cửa sổ. Có thể dùng Ctrl++ và Ctrl+- để đổi mức hoặc Ctrl+0 để về tự động. Ứng dụng ghi nhớ lựa chọn khi đóng.
 - Dán URL Google Sheets, bấm Kiểm tra quyền. App đọc danh sách tab và kiểm tra Drive `capabilities.canEdit`. Chỉ khi xác nhận quyền chỉnh sửa mới cho phép đẩy; lỗi quyền đọc hiện trong nhật ký/hộp thoại. Quyền cấp file không đảm bảo mọi thay đổi đều được chấp nhận (chính sách Workspace, vùng bảo vệ, giới hạn Google... vẫn áp dụng).
-- Chọn thư mục Excel, bấm Quét / đối chiếu. Nếu chưa đăng nhập, vẫn xem được file cục bộ nhưng không đẩy được.
+- Chọn thư mục Excel rồi bấm **Quét và đối chiếu**. Khi đã đăng nhập và nhập link, ứng dụng đối chiếu tên tab đích và kiểm tra quyền trong cùng bước này. Có thể quét thư mục để xem tệp cục bộ trước khi đăng nhập.
 - Mặc định mỗi file tương ứng một tab đích: `1-1.xlsx` → `1-1`, lấy worksheet đầu tiên hiển thị. Hỗ trợ `.xlsx`, `.xlsm`, `.xls` (không hỗ trợ `.xlsb`, file mã hóa hoặc file hỏng). Bỏ qua file tạm `~$`.
-- Bật Quét thư mục con nếu cần. Nếu hai file trùng tên đích, app chặn cả hai để tránh nhầm hồ sơ; đổi tên hoặc tách thư mục rồi quét lại.
-- Bật Lấy tất cả tab hiển thị nếu file có nhiều worksheet cần đẩy. Với nhiều tab, tên đích là `tên file - tên tab nguồn`. Một tab hiển thị vẫn dùng tên file. Tên được làm sạch ký tự đặc biệt và giới hạn 100 ký tự; nếu trùng sau chuẩn hóa sẽ báo lỗi.
-- Chọn một dòng, Ctrl+click chọn rời rạc, Shift+click chọn một dải, Ctrl+A chọn tất cả dòng đang lọc. Chọn nhiều trong bộ lọc khác nhau vẫn được giữ; kiểm tra số đã chọn trước khi xác nhận.
+- Bật **Gồm thư mục con** nếu cần. Nếu hai tệp trùng tên đích, ứng dụng chặn cả hai để tránh nhầm hồ sơ. Hãy đổi tên hoặc tách thư mục rồi quét lại.
+- Bật **Mọi tab hiển thị** nếu tệp có nhiều worksheet cần tải lên. Với nhiều tab, tên đích là `tên file - tên tab nguồn`. Một tab hiển thị vẫn dùng tên tệp. Ứng dụng làm sạch ký tự đặc biệt, giới hạn tên ở 100 ký tự và báo lỗi nếu tên trùng sau chuẩn hóa.
+- Dùng Ctrl+F để tìm tệp. Ctrl+click chọn từng dòng và Shift+click chọn một dải. Nút **Chọn kết quả** hoặc Ctrl+A trong bảng chọn tất cả dòng đang hiển thị. Lựa chọn được giữ khi đổi bộ lọc và số tệp được chọn ngoài bộ lọc hiện bên dưới bảng.
 - Nhấp đúp file để xem đường dẫn, tên tab nguồn/đích. Tab Google Sheets hiển thị danh sách trực tuyến; nhấp đúp để mở đúng gid trên trình duyệt.
 - **Đã có** chỉ có nghĩa là trùng tên tab (không phân biệt hoa thường, bỏ khoảng trắng ngoài). Không đối chiếu nội dung ô, không chứng minh dữ liệu đúng. **Có một phần** chỉ dùng khi nhiều tab đích. Màu xanh: chưa có; xám: đã có; cam: một phần; đỏ nhạt: lỗi/trùng nội bộ.
-- Đẩy file đã chọn: áp dụng chính sách đang chọn. Đẩy tất cả chưa có: xử lý toàn bộ file thiếu tab (kể cả ngoài bộ lọc), luôn bỏ qua tab đã có.
-- Chế độ trùng:
-  1. **Bỏ qua** (mặc định): không sửa tab đã tồn tại.
-  2. **Tạo tên mới**: thêm `(2)`, `(3)`... nếu trùng. Chạy lại chế độ này có thể tạo thêm bản sao, nên chỉ dùng khi có chủ đích.
-  3. **Thay thế có bản lưu**: sao chép tab mới trước, rồi đổi tên tab cũ và tab mới trong cùng một Sheets batchUpdate. Không tự xóa tab cũ. GID của tab chính sẽ đổi; link cũ/công thức tham chiếu có thể vẫn trỏ vào bản cũ. Không dùng cho file có tham chiếu phức tạp nếu chưa thử nghiệm.
+- **Tải tệp đã chọn** dùng chế độ trong mục **Khi trùng tab**. **Tải tệp chưa có** lấy mọi tệp có toàn bộ tên tab đích chưa tồn tại, kể cả tệp ngoài bộ lọc.
+- Chế độ mặc định **Chặn tệp trùng tab** bỏ qua cả tệp nếu ít nhất một tab đích đã tồn tại. Muốn xử lý tệp **Có một phần**, chọn một trong các chế độ sau:
+  - **Tạo tên khác khi trùng** thêm số thứ tự khi cần. **Thêm hậu tố (mới)** luôn thêm hậu tố rồi chọn số thứ tự nếu tên đó cũng đã có.
+  - **Thay sheet (đổi GID)** xóa tab cũ và đưa tab mới vào vị trí cũ. Công thức và liên kết trỏ tới GID cũ có thể bị lỗi.
+  - **Thay nội dung (giữ GID)** thay ô, ô gộp, định dạng và độ rộng cột trong tab đích cùng tên. Các đối tượng như biểu đồ, ảnh và quy tắc định dạng có điều kiện thuộc về tab đích vẫn được giữ.
+  - **Thay sheet, giữ bản sao** đổi tên tab cũ thành bản lưu rồi tạo tab chính. Công thức tham chiếu có thể vẫn trỏ vào bản lưu.
 - Nút Dừng ngừng trước file kế tiếp, không ngắt giữa tác vụ API. Khi có lỗi ở một file, app ghi log và tiếp tục file sau. Khi API không xác nhận kết quả ghi, app không tự gửi lại mù quáng; kiểm tra log/tab `Copy of…` và quét lại trước khi chạy lại. Không chạy đồng thời nhiều app lên cùng một Google Sheets.
 - Sau đẩy, app tự đọc lại trạng thái trên Google Sheets. Có thể xuất CSV danh sách đối chiếu; CSV dùng UTF-8 BOM để Excel đọc tiếng Việt.
 
@@ -52,36 +92,51 @@ Google có thể thay đổi font, công thức, định dạng in, ảnh, condi
 
 ## 5. Dữ liệu cục bộ và bảo mật
 
-- `%LOCALAPPDATA%\ExcelSheetsManager\config.json`: đường dẫn JSON, thư mục, link và tùy chọn.
-- `%LOCALAPPDATA%\ExcelSheetsManager\token.json`: OAuth token cục bộ (JSON không mã hóa; bảo vệ tài khoản Windows và không chia sẻ file này).
-- `%LOCALAPPDATA%\ExcelSheetsManager\activity.log`: lịch sử thao tác; có tên file, tài khoản và chi tiết lỗi.
+- Linux: `${XDG_DATA_HOME:-$HOME/.local/share}/ExcelSheetsManager/` (XDG phải là đường dẫn tuyệt đối). Windows: `%LOCALAPPDATA%\ExcelSheetsManager\`.
+- `config.json`: đường dẫn OAuth JSON, thư mục, link và tùy chọn.
+- `token.json`: token OAuth cục bộ. Trên Linux thư mục được đặt 0700 và file nhạy cảm 0600. Token không mã hóa; không chia sẻ. Config, token và checkpoint được ghi thay thế nguyên tử qua file tạm riêng.
+- `projects.json` lưu danh sách dự án. `projects/<spreadsheet-id>/` lưu danh mục, GUID, GID, file nhập, lịch sử tên và bản sao. `upload_history.sqlite3` lưu các lượt tải lên và xóa tab theo bảng tính.
+- `activity.log`: lịch sử thao tác, có tên file, tài khoản và chi tiết lỗi. `job_*.json`: checkpoint.
 - Đăng xuất xóa token cục bộ, không thu hồi quyền Google từ xa. Muốn thu hồi, vào https://myaccount.google.com/connections.
-- Không có dữ liệu gốc hay token mẫu trong ZIP. Không gửi credentials/token vào chat, không commit lên Git.
+- Không có dữ liệu gốc hoặc OAuth JSON/token trong ZIP. Không gửi credentials/token vào chat, không commit lên Git.
+- Nếu dùng OAuth Desktop JSON cũ từ Windows, chọn lại file JSON trên Linux và đăng nhập; không cần tạo client khác chỉ vì đổi OS. Trình duyệt mặc định (Edge nếu đã đặt) được dùng theo cơ chế webbrowser/OAuth cục bộ của hệ thống.
 
 ## 6. Kiểm thử
 
-Sau khi cài dependencies: `.venv\Scripts\python.exe -m unittest discover -s tests -v`.
+Linux: `bash TEST_LINUX.sh` (cài pytest nếu cần). Nếu chạy không có màn hình, cài `xvfb` và `xauth` để chạy test GUI qua Xvfb. Windows: `.venv\Scripts\python.exe -m pip install pytest` rồi `.venv\Scripts\python.exe -m pytest -q`.
 
-Kiểm thử cục bộ gồm xử lý link, đối chiếu, tên trùng, thứ tự, nhiều worksheet, quyền đọc/ghi giả lập, batch đổi tên bảo toàn tab cũ và không retry ghi mù quáng. Phiên bản này chưa xác thực OAuth hoặc upload lên Google thật, chưa chạy build EXE trên Windows trong môi trường tạo gói. Cần kiểm tra tích hợp bằng tài khoản của bạn.
-
+Bộ test chạy trong thư mục dữ liệu tạm, không gọi Google thật. Bản 2.1.1 đã đạt 35 bài test trên Linux với màn hình ảo; kiểm tra thêm bố cục 1000x650, đường dẫn XDG, quyền file, launcher, loại file khóa LibreOffice và cú pháp Bash. Chưa xác thực OAuth/upload thật, chưa cài dependency trực tuyến hay build PyInstaller trong môi trường tạo ZIP. Báo cáo lịch sử của bản 2.1.1 nằm trong `TEST_REPORT.txt`. Bản 2.3 bổ sung kiểm thử danh mục, dự án, xóa tab và các chế độ tải lên bằng Google API giả lập.
 
 ## 7. Mới trong V2.0 — Quản lý tab và CHỈNH FORM IN
 
-Giữ nguyên toàn bộ chức năng V1.0 và cấu hình OAuth. Không cần chọn thư mục Excel nếu chỉ quản lý tab: đăng nhập, nhập link, Kiểm tra quyền, mở **Tab trên Google Sheets**. Bảng hiển thị thứ tự thật trên Google. Ctrl/Shift/Ctrl+A để chọn nhiều tab. Chọn phạm vi: hồ sơ dạng số, tab đã chọn, hoặc tất cả (trừ CHINH_FORM_IN_BAO_CAO). Chọn thao tác, **Xem trước** để đọc kế hoạch trong nhật ký, rồi **Thực thi** để ghi. Không mở app khác hoặc sửa Google Sheets đồng thời trong lúc chạy. Xem trước không khóa dữ liệu; khi thực thi app đọc lại dữ liệu.
+Giữ nguyên toàn bộ chức năng V1.0 và cấu hình OAuth. Không cần chọn thư mục Excel nếu chỉ quản lý tab: đăng nhập, nhập link, Kiểm tra quyền, mở **Google Sheets**. Bảng hiển thị thứ tự thật trên Google. Ctrl/Shift/Ctrl+A để chọn nhiều tab. Chọn phạm vi: hồ sơ dạng số, tab đã chọn, hoặc tất cả (trừ CHINH_FORM_IN_BAO_CAO). Chọn thao tác, **Xem trước** để đọc kế hoạch trong nhật ký, rồi **Thực thi** để ghi. Không mở app khác hoặc sửa Google Sheets đồng thời trong lúc chạy. Xem trước không khóa dữ liệu; khi thực thi app đọc lại dữ liệu.
 
 - Sắp xếp tab theo số tự nhiên, tăng/giảm dần; tab ngoài phạm vi giữ vị trí cuối cùng. Không đổi dữ liệu, không đổi gid. Đổi tên: chọn một tab và nhập tên mới; không sửa tiêu đề hồ sơ tự động (chạy chuẩn hóa sau nếu cần).
 - Chuẩn hóa form: nhận diện hàng tiêu đề theo nhãn A:G, khớp toàn bộ sau chuẩn hóa tiếng Việt, chọn hàng duy nhất có điểm cao nhất. Nếu mơ hồ hoặc vùng gộp giao ranh giới nguy hiểm, bỏ qua. Chuẩn hóa về hàng 4; ba hàng đầu A:G gộp từng hàng và ghi lại tiêu đề, tên hồ sơ, năm lấy từ C. Không thay nội dung A4:G4. Tự tính STT và khoảng F theo quy tắc cũ, giữ công thức và khoảng nhập sẵn; F đảo tô vàng, tab đỏ. Không tự điền F trống. Font Times New Roman 15 toàn bộ vùng dữ liệu, kể cả cột H+ có dữ liệu; A:G căn giữa, wrap, bỏ cố định, viền, tự giãn hàng. Độ rộng mặc định A:G = 55,140,115,470,120,95,105 px; có thể chỉnh 7 số ngay trên giao diện.
 - Áp dụng form mẫu: nhập đúng tên tab mẫu. App chỉ lấy style trực tiếp 3 hàng đầu, tiêu đề và hàng thân đầu tiên của mẫu; không sao chép giá trị/công thức/định dạng số. Vẫn ép font 15, độ rộng theo cấu hình và giãn hàng; mẫu không bị chỉnh sửa. Không sao chép chiều cao/độ rộng từ mẫu vì dùng cấu hình 15 mới.
 - Xóa H+ mặc định TẮT. Bật sẽ xóa hẳn dữ liệu/công thức H trở đi, cần xác nhận. Cắt đuôi mặc định TẮT. Khi bật, chỉ cắt phần đuôi không có giá trị hoặc công thức và dài ít nhất 3 hàng; không cắt từ đoạn 3 hàng trống xen giữa. Không tự xóa hàng đầu nếu hàng đó có dữ liệu. Việc cắt đuôi xét giá trị/công thức, không bảo đảm giữ ghi chú, hình ảnh, định dạng hoặc các cấu trúc không chứa giá trị. Nên sao lưu trước thao tác cấu trúc. Ba hàng tiêu đề A:G sẽ được ghi lại; chỉ sử dụng với tab hồ sơ có cấu trúc phù hợp.
 - Điền nội dung: nhập E5 (ví dụ), nhập nội dung, ghi cùng một chuỗi vào cột từ E5 đến hàng cuối có giá trị/công thức. Ghi đè cả công thức cũ và các hàng trống xen giữa, không kéo dài lưới. Bỏ qua vùng giao ô gộp. Chuỗi 001 và =ABC lưu dưới dạng văn bản.
-- Kiểm tra lỗi: F5 đến hàng cuối có dữ liệu, kể cả hàng trống xen giữa; ô F trống hoặc ô chứa [không rõ] ở bất kỳ cột nào được tô đỏ, tab tím. Không tự xóa màu lỗi cũ khi đã sửa. Chạy riêng, không sửa nội dung. Bỏ cố định: đặt frozen rows/columns = 0.
+- Kiểm tra lỗi: F5 đến hàng cuối có dữ liệu, kể cả hàng trống xen giữa; ô F trống hoặc ô chứa “không rõ” hoặc “không có” ở bất kỳ cột nào được tô đỏ, tab có lỗi cũng được tô đỏ. Không tự xóa màu lỗi cũ khi đã sửa. Chạy riêng, không sửa nội dung. Bỏ cố định: đặt frozen rows/columns = 0.
 - Tiến độ: một worker, batchGet theo nhóm tối đa 10 tab, gom tối đa 1200 request/1.8 MB mỗi lô; không chia một thao tác cấu trúc tab. Ghi tối đa khoảng 27 lượt/phút; gặp quota đọc/ghi chờ 65 giây và thử lại tối đa 5 lần. Lỗi 400/403/404 được tách lô tìm tab lỗi. Lỗi mạng không rõ đã ghi hay chưa sẽ giữ pending và dừng để kiểm tra, tránh tự lặp thao tác xóa/chèn.
 - Dừng: dừng giữa các lô (không ngắt request đang chạy), nút Tiếp tục dùng checkpoint theo tài khoản + spreadsheet ID, Chạy lại lỗi chỉ lấy tab LỖI đã ghi nhận của lượt hoàn tất. Nút Báo cáo xuất CSV từ checkpoint, không tạo tab báo cáo trên Google. Nhật ký xem trên app hoặc activity.log. Nếu checkpoint có pending, kiểm tra kết quả trên Google trước khi sao lưu/đổi tên file checkpoint thủ công trong thư mục nhật ký rồi tạo lượt mới. Không chỉnh sửa checkpoint trong khi app chạy. Không có trigger chạy khi đóng app.
 
 ### Kiểm thử
 
-`python -m unittest discover -s tests -v` — 29 kiểm thử logic cục bộ. Đã kiểm tra khởi tạo GUI bằng màn hình ảo Linux và biên dịch cú pháp. Chưa có OAuth thực tế để kiểm thử trực tiếp trên Google Sheets hoặc đóng gói EXE Windows. Hãy thử Xem trước và chạy trên một bản sao Google Sheets trước khi xử lý hồ sơ thật.
+Xem mục 6 để chạy bộ kiểm thử hiện tại. Hãy thử Xem trước và chạy trên một bản sao Google Sheets trước khi xử lý hồ sơ thật.
 
 ## V2.1 — Hiển thị nút đẩy Excel
 
 Hai nút đẩy nằm ngay trên bảng Excel, có số lượng và thông báo điều kiện. Thanh tiến độ và nút Dừng nằm ở chân cửa sổ. Chọn file bằng Ctrl/Shift/Ctrl+A; lựa chọn vẫn được giữ khi lọc. Chế độ bỏ qua không đẩy lại file đã có đủ tab. Sau khi đăng nhập, chọn thư mục và bấm Quét / đối chiếu (kiểm tra quyền chỉnh sửa).
+
+## V2.1.1 — Hỗ trợ Linux
+
+Giữ nguyên quy tắc xử lý Sheets, quyền OAuth, chế độ upload và giới hạn API. Thay font giao diện bằng font có sẵn trên Linux (ưu tiên DejaVu Sans), không đổi font Times New Roman của bảng tính Google. Điều chỉnh kích thước cửa sổ theo màn hình và chia hàng nút quản lý tab để tránh khuất nút. Mở thư mục nhật ký qua xdg-open. Quét bỏ qua file khóa LibreOffice. Không thay đổi dữ liệu Google khi cài app.
+
+
+## V2.3 — Dự án, danh mục và sao lưu
+
+- Trong tab **Dự án**, thêm dự án bằng link Google Sheets, chọn **Dùng dự án** để chuyển sang dự án đó, hoặc đổi tên và bỏ liên kết. Khung **Dự án đang dùng** có nút **Đồng bộ** và tùy chọn tự đồng bộ mỗi 60 giây. Menu **Thư mục dự án…** tạo, chọn, mở hoặc nhập tệp vào thư mục Excel. Khi cập nhật từ 2.1.1, link đang lưu trở thành dự án và giữ thư mục Excel đã chọn.
+- **Danh mục / GUID** nhập danh mục từ sheet đang hoạt động của tệp XLSX/XLSM. Đặt hàng tiêu đề trong 30 dòng đầu, dùng các cặp cột H_01 (hoặc SH_01) và SHS_01, rồi thêm cặp tương ứng cho từng đời mã. Mã đời 01 duy nhất là khóa của hồ sơ. Có thể thêm cột TIÊU ĐỀ và MÃ TẠM. Chọn đời mã đang dùng để đối chiếu, xác minh liên kết theo GID rồi chọn đời mã đích để đổi tên từng tab. GUID được lưu cục bộ theo GID. **Lịch sử tên** cho phép hoàn tác nếu tab còn tên sau và tên cũ còn trống.
+- Trong **Google Sheets**, tìm theo tên tab hoặc mở **Tên tab…** để sao chép danh sách theo thứ tự trên Google. Dùng **Công cụ…** để chuẩn hóa tên, tô hoặc xóa màu, đếm dòng từ hàng 5, đếm một khoảng hồ sơ và đánh lại STT. **Xóa tab…** yêu cầu quyền chỉnh sửa và xác nhận, đồng thời giữ ít nhất một tab hiển thị.
+- Tab **Lịch sử tải lên** lưu tài khoản, tệp, tab đích, chế độ và kết quả. Kết quả “Chưa xác nhận” có thể xảy ra khi mất phản hồi, hãy đối chiếu danh sách tab trước khi gửi lại. Danh mục GUID và đối chiếu tải lên theo tên tab hoạt động độc lập.
+- Trong tab **Dự án**, **Sao lưu… → Tải bản sao XLSX** xuất bảng tính qua Google Drive và lưu kèm JSON trạng thái dự án. Drive giới hạn dữ liệu xuất qua API ở 10 MB. XLSX lưu dữ liệu theo khả năng chuyển đổi của Google và không bao gồm quyền chia sẻ, lịch sử Drive hoặc Apps Script.

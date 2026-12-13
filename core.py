@@ -2,11 +2,12 @@ from __future__ import annotations
 import re
 from collections import Counter
 from dataclasses import dataclass, field
+from itertools import groupby
 from pathlib import Path
 from urllib.parse import urlparse
 
 EXTENSIONS = {'.xlsx', '.xlsm', '.xls'}
-POLICIES = ('skip', 'rename', 'backup')
+POLICIES = ('skip', 'rename', 'backup', 'new', 'replace', 'content')
 
 
 def spreadsheet_id(value: str) -> str:
@@ -35,17 +36,15 @@ def natural(s: str):
     return tuple((0, int(x)) if x.isdigit() else (1, x.casefold()) for x in re.split(r'(\d+)', s))
 
 
-def unique_title(base: str, used: set[str]) -> str:
+def unique_title(base: str, used: set[str], suffix='') -> str:
     base = title(base)
-    if key(base) not in used:
-        return base
+    candidate = base[:100 - len(suffix)] + suffix
     n = 2
-    while True:
-        suffix = f' ({n})'
-        candidate = base[:100-len(suffix)] + suffix
-        if key(candidate) not in used:
-            return candidate
+    while key(candidate) in used:
+        ending = suffix + f' ({n})'
+        candidate = base[:100 - len(ending)] + ending
         n += 1
+    return candidate
 
 
 def local_sheets(path: Path) -> list[str]:
@@ -85,7 +84,7 @@ def scan(folder: Path, recursive: bool, all_tabs: bool) -> list[Entry]:
         raise ValueError('Thư mục không tồn tại.')
     paths = folder.rglob('*') if recursive else folder.iterdir()
     result = []
-    for p in sorted((p for p in paths if p.is_file() and not p.name.startswith('~$') and p.suffix.lower() in EXTENSIONS), key=lambda p: natural(str(p.relative_to(folder)))):
+    for p in sorted((p for p in paths if p.is_file() and not p.name.startswith(('~$', '.~lock.')) and p.suffix.lower() in EXTENSIONS), key=lambda p: natural(str(p.relative_to(folder)))):
         e = Entry(p)
         try:
             e.signature = signature(p)
@@ -122,7 +121,7 @@ def classify(entries: list[Entry], remote: dict[str, dict], online: bool) -> Non
 
 def rename_requests(new_id: int, desired: str, existing: dict | None, used: set[str], policy: str, stamp: str):
     requests = []
-    actual = desired
+    actual = unique_title(desired, used, suffix=' (mới)') if policy == 'new' else desired
     backup = None
     if existing:
         if policy == 'skip':
@@ -133,7 +132,48 @@ def rename_requests(new_id: int, desired: str, existing: dict | None, used: set[
             suffix = f' [bak {stamp}]'
             backup = unique_title(existing['title'][:100-len(suffix)] + suffix, used)
             requests.append({'updateSheetProperties': {'properties': {'sheetId': existing['sheetId'], 'title': backup}, 'fields': 'title'}})
-        else:
+        elif policy == 'replace':
+            requests.append({'deleteSheet': {'sheetId': existing['sheetId']}})
+            requests.append({'updateSheetProperties': {
+                'properties': {'sheetId': new_id, 'index': existing.get('index', 0)}, 'fields': 'index'}})
+        elif policy != 'new':
             raise ValueError('Chính sách không hợp lệ.')
     requests.append({'updateSheetProperties': {'properties': {'sheetId': new_id, 'title': actual}, 'fields': 'title'}})
     return requests, actual, backup
+
+
+def content_requests(source, target, column_widths=()):
+    """Replace cells in a grid while retaining the destination sheet ID."""
+    if any(p.get('sheetType', 'GRID') != 'GRID' for p in (source, target)):
+        raise ValueError('Chỉ thay thế nội dung sheet dạng lưới.')
+    src, dst = source['gridProperties'], target['gridProperties']
+    rows, cols = src['rowCount'], src['columnCount']
+    target_id = target['sheetId']
+    full = {'sheetId': target_id}
+    source_range = dict(sheetId=source['sheetId'], startRowIndex=0, endRowIndex=rows,
+                        startColumnIndex=0, endColumnIndex=cols)
+    destination = dict(source_range, sheetId=target_id)
+    requests = [
+        {'updateSheetProperties': {'properties': {'sheetId': target_id, 'gridProperties': {
+            'rowCount': max(rows, dst['rowCount']), 'columnCount': max(cols, dst['columnCount'])}},
+            'fields': 'gridProperties.rowCount,gridProperties.columnCount'}},
+        {'unmergeCells': {'range': full}},
+        {'updateCells': {'range': full,
+            'fields': 'userEnteredValue,userEnteredFormat,note,dataValidation,textFormatRuns'}},
+        {'updateSheetProperties': {'properties': {'sheetId': target_id, 'gridProperties': {
+            'frozenRowCount': src.get('frozenRowCount', 0),
+            'frozenColumnCount': src.get('frozenColumnCount', 0)}},
+            'fields': 'gridProperties.frozenRowCount,gridProperties.frozenColumnCount'}},
+        {'copyPaste': {'source': source_range, 'destination': destination, 'pasteType': 'PASTE_NORMAL'}},
+        {'copyPaste': {'source': source_range, 'destination': destination, 'pasteType': 'PASTE_DATA_VALIDATION'}},
+    ]
+    start = 0
+    for width, columns in groupby(column_widths):
+        end = start + sum(1 for _ in columns)
+        if width is not None:
+            requests.append({'updateDimensionProperties': {
+                'range': {'sheetId': target_id, 'dimension': 'COLUMNS', 'startIndex': start, 'endIndex': end},
+                'properties': {'pixelSize': width}, 'fields': 'pixelSize'}})
+        start = end
+    requests.append({'deleteSheet': {'sheetId': source['sheetId']}})
+    return requests

@@ -6,3 +6,7 @@ dist/
 credentials*.json
 client_secret*.json
 token*.json
+.venv-linux/
+build-linux/
+dist-linux/
+.pytest_cache/

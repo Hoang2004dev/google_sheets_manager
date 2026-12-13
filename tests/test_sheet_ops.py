@@ -56,7 +56,7 @@ class SheetTests(unittest.TestCase):
     def test_fill_literal(self):
         p=plan_fill(tab(),data(['','A'],[],['','B']),{'cell':'E5','text':'=001'}); a=p.requests[0]['repeatCell']; self.assertEqual(a['range']['endRowIndex'],7); self.assertEqual(a['cell']['userEnteredValue'],{'stringValue':'=001'})
     def test_scan_all_columns(self):
-        raw=data(['','A','','','','','','[KHÔNG RÕ]'],['','B','','','','']); p=plan_scan(tab(),raw,raw); self.assertIn('F trống 2',p.detail); self.assertIn('[không rõ] 1',p.detail); self.assertEqual(p.requests[-1]['updateSheetProperties']['properties']['tabColorStyle']['rgbColor'],PURPLE)
+        raw=data(['','A','','','','','','[KHÔNG RÕ]'],['','B','','','','']); p=plan_scan(tab(),raw,raw); self.assertIn('F trống 2',p.detail); self.assertIn('không rõ / không có 1',p.detail); self.assertEqual(p.requests[-1]['updateSheetProperties']['properties']['tabColorStyle']['rgbColor'],RED)
     def test_scan_zero_not_blank(self):
         raw=data(['','A','','','',0]); self.assertIn('F trống 0',plan_scan(tab(),raw,raw).detail)
 
