@@ -15,16 +15,16 @@ def text_cell(text):
 
 @pytest.mark.parametrize('text', [
     '1, 4, 2, 5', '1, 2, QĐ', '1, 2', '1, 2, 3,  6 ', '1, Giấy trích lục, 5',
-    '1a', '1a, 3, 4',
+    '1a', '1a, 3, 4', '1, 3, 4, 7, 11', '11',
 ])
 def test_valid_codes_need_no_write(text):
     assert attachment_code_update(text_cell(text)) is None
 
 
 @pytest.mark.parametrize(('text', 'expected'), [
-    ('1, 3, 2004', '1, 3, 4'), ('1 2', '1, 2'), ('12', '1, 2'),
-    ('1Giấy trích lục 5', '1, Giấy trích lục, 5'), ('1a 23', '1a, 2, 3'),
-    ('1QĐ2', '1, QĐ, 2'),
+    ('1, 3, 2004', '1, 3, 4'), ('1 2', '1, 2'), ('1,3,4,7,11', '1, 3, 4, 7, 11'),
+    ('1 3 4 7 11', '1, 3, 4, 7, 11'), ('1Giấy trích lục 5', '1, Giấy trích lục, 5'),
+    ('1a 11', '1a, 11'), ('1QĐ2', '1, QĐ, 2'),
 ])
 def test_repairs_are_idempotent(text, expected):
     assert attachment_code_update(text_cell(text)) == expected
@@ -48,9 +48,9 @@ def test_preview_and_write_attachment_codes(tmp_path, highlight):
     small_tab = {**tab, 'sheetId': 8, 'title': 'C', 'gridProperties': {'rowCount': 5, 'columnCount': 8}}
     meta = {'sheets': [{'properties': p} for p in (tab, small_tab)]}
     cells = [
-        {'userEnteredValue': {'numberValue': 12}}, text_cell('1a 23'), {},
+        text_cell('1,2'), text_cell('1a 11'), {},
         {'userEnteredValue': {'formulaValue': '=12'}, 'formattedValue': '12'},
-        {'effectiveValue': {'numberValue': 12}}, text_cell('1, 4, 2, 5'), text_cell('1, 3, 2004'),
+        {'effectiveValue': {'numberValue': 12}}, text_cell('1, 3, 4, 7, 11'), text_cell('1, 3, 2004'),
         text_cell('không có'), text_cell('   '),
         {'userEnteredValue': {'formulaValue': '=""'}, 'effectiveValue': {'stringValue': ''}},
     ]
@@ -89,7 +89,7 @@ def test_preview_and_write_attachment_codes(tmp_path, highlight):
     ]
     assert all(w['fields'] == 'userEnteredValue' for w in writes)
     assert [w['rows'] for w in writes] == [
-        [{'values': [text_cell('1, 2')]}, {'values': [text_cell('1a, 2, 3')]}],
+        [{'values': [text_cell('1, 2')]}, {'values': [text_cell('1a, 11')]}],
         [{'values': [text_cell('1, 3, 4')]}],
     ]
     colors = [req['repeatCell'] for req in requests if 'repeatCell' in req]

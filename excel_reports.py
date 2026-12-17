@@ -37,31 +37,7 @@ def save_report(workbook, path, skipped):
 def write_linked_report(path, sid, title, headers, widths, entries, skipped):
     workbook = Workbook()
     workbook.remove(workbook.active)
-
-    def new_page():
-        page_title = title if not workbook.worksheets else f'{title} {len(workbook.worksheets) + 1}'
-        sheet = workbook.create_sheet(page_title)
-        sheet.append(headers)
-        for col, width in enumerate(widths, start=1):
-            sheet.column_dimensions[get_column_letter(col)].width = width
-        return sheet
-
-    sheet = new_page()
-    row = 1
-    for values, gid, address in entries:
-        # Keep each worksheet within Excel's limit on hyperlinks.
-        if row == 65001:
-            sheet = new_page()
-            row = 1
-        row += 1
-        sheet.append([ILLEGAL_CHARACTERS_RE.sub('', v) if isinstance(v, str) else v for v in values]
-                     + [f'Mở ô {address}'])
-        for col, value in enumerate(values, start=1):
-            if isinstance(value, str):
-                sheet.cell(row, col).data_type = 's'
-        link = sheet.cell(row, len(headers))
-        link.hyperlink = f'https://docs.google.com/spreadsheets/d/{sid}/edit#gid={gid}&range={address}'
-        link.style = 'Hyperlink'
+    _append_linked_rows(workbook, sid, title, headers, widths, entries)
     save_report(workbook, path, skipped)
 
 
@@ -77,3 +53,54 @@ def write_cell_issue_report(path, sid, title, issues, skipped):
     entries = (((name, address, value, reason), gid, address) for gid, name, address, value, reason in issues)
     write_linked_report(path, sid, title, ['Tên tab', 'Ô', 'Giá trị', 'Lý do lỗi', 'Liên kết Google Sheets'],
                         (28, 12, 28, 80, 24), entries, skipped)
+
+
+def _append_linked_rows(workbook, sid, title, headers, widths, entries):
+    def new_page():
+        page_title = title if title not in workbook.sheetnames else f'{title} {len(workbook.worksheets) + 1}'
+        sheet = workbook.create_sheet(page_title)
+        sheet.append(headers)
+        for col, width in enumerate(widths, start=1):
+            sheet.column_dimensions[get_column_letter(col)].width = width
+        return sheet
+
+    sheet = new_page()
+    row = 1
+    for values, gid, address in entries:
+        if row == 65001:
+            sheet = new_page()
+            row = 1
+        row += 1
+        sheet.append([ILLEGAL_CHARACTERS_RE.sub('', v) if isinstance(v, str) else v for v in values]
+                     + [f'Mở ô {address}'])
+        for col, value in enumerate(values, start=1):
+            if isinstance(value, str):
+                sheet.cell(row, col).data_type = 's'
+        link = sheet.cell(row, len(headers))
+        link.hyperlink = f'https://docs.google.com/spreadsheets/d/{sid}/edit#gid={gid}&range={address}'
+        link.style = 'Hyperlink'
+
+
+def write_audit_report(path, sid, cell_issues, duplicate_columns=None, duplicate_groups=(), skipped=()):
+    workbook = Workbook()
+    workbook.remove(workbook.active)
+    issue_entries = (((category, name, address, value, reason), gid, address)
+                     for category, gid, name, address, value, reason in cell_issues)
+    _append_linked_rows(
+        workbook, sid, 'Tổng hợp lỗi',
+        ['Loại kiểm tra', 'Tên tab', 'Ô', 'Giá trị', 'Lý do lỗi', 'Liên kết Google Sheets'],
+        (20, 28, 12, 28, 70, 24),
+        issue_entries,
+    )
+    if duplicate_columns and duplicate_groups:
+        dup_entries = (((number, name, row, first, second), gid, f'{duplicate_columns[0]}{row}')
+                       for number, group in enumerate(duplicate_groups, start=1)
+                       for gid, name, row, first, second in group)
+        _append_linked_rows(
+            workbook, sid, 'Trùng thừa',
+            ['Nhóm trùng', 'Tên tab', 'Hàng', f'Cột {duplicate_columns[0]}',
+             f'Cột {duplicate_columns[1]}', 'Liên kết'],
+            (14, 28, 10, 32, 70, 20),
+            dup_entries,
+        )
+    save_report(workbook, path, skipped)

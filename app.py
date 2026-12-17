@@ -15,6 +15,7 @@ from sheet_ops import (DEFAULT_FORM_DELETE_FROM, DEFAULT_FORM_HIDE_FROM, WIDTHS,
                        form_columns, parse_cell)
 from sheet_runner import SheetRunner, Stopped
 from folio_tools import write_folio_report
+from record_checks import write_audit_job_report, write_issue_report
 from excel_reports import write_cell_issue_report, write_duplicate_report
 from core import scan, classify, spreadsheet_id
 from google_service import login
@@ -26,9 +27,8 @@ DATA = ensure_data_directory()
 TOKEN = DATA / 'token.json'
 CONFIG = DATA / 'config.json'
 LOG = DATA / 'activity.log'
-DUPLICATE_CHECK = 'Kiểm tra trùng thừa'
-AUTHOR_CHECK = 'Báo cáo tác giả khác xã'
 TAB_STATISTICS = 'Thống kê màu và hồ sơ thiếu'
+AUDIT_CHECK = 'Kiểm tra tổng quát'
 FILTERS = ['Tất cả', 'Chưa có', 'Đã có', 'Có một phần', 'Trùng nội bộ', 'Lỗi file', 'Chưa đối chiếu']
 POLICY_LABELS = {
     'Chặn tệp trùng tab': 'skip',
@@ -645,11 +645,19 @@ class App(ProjectUI, tk.Tk):
         self.clear_cell = tk.StringVar(value='G5')
         self.attachment_cell = tk.StringVar(value='H5')
         self.folio_cell = tk.StringVar(value='F5')
+        self.symbol_cell = tk.StringVar(value='B5')
+        self.date_cell = tk.StringVar(value='C5')
         self.duplicate_left = tk.StringVar(value='B')
         self.duplicate_right = tk.StringVar(value='D')
         self.duplicate_first_row = tk.StringVar(value='5')
         self.author_cell = tk.StringVar(value='E5')
         self.author_phrase = tk.StringVar()
+        self.check_symbols = tk.BooleanVar(value=True)
+        self.check_dates = tk.BooleanVar(value=True)
+        self.check_folios = tk.BooleanVar(value=True)
+        self.check_attachments = tk.BooleanVar(value=True)
+        self.check_authors = tk.BooleanVar(value=False)
+        self.check_duplicates = tk.BooleanVar(value=False)
         self.highlight_blank_codes = tk.BooleanVar(value=False)
         self.keep_khuyet = tk.BooleanVar(value=False)
         self.descending = tk.BooleanVar(value=False)
@@ -657,9 +665,9 @@ class App(ProjectUI, tk.Tk):
         bar = ttk.Frame(parent)
         bar.pack(fill='x')
         for row, label, variable, values in (
-            (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Chuẩn hóa mã kèm theo',
-                                         'Kiểm tra và chuẩn hóa số tờ', DUPLICATE_CHECK, AUTHOR_CHECK, TAB_STATISTICS, 'Điền nội dung',
-                                         'Xóa nội dung cột', 'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
+            (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', AUDIT_CHECK,
+                                         TAB_STATISTICS, 'Điền nội dung', 'Xóa nội dung cột',
+                                         'Bỏ cố định', 'Sắp xếp tab')),
             (scope_bar, 'Phạm vi', self.scope, ('Tab hồ sơ dạng số', 'Tab đã chọn', 'Tất cả tab')),
         ):
             label_style = 'Sheets.PaneMeta.TLabel' if row is scope_bar else 'TLabel'
@@ -677,10 +685,7 @@ class App(ProjectUI, tk.Tk):
         template = ttk.Frame(parent)
         fill = ttk.Frame(parent)
         clear = ttk.Frame(parent)
-        attachments = ttk.Frame(parent)
-        folios = ttk.Frame(parent)
-        duplicates = ttk.Frame(parent)
-        authors = ttk.Frame(parent)
+        audit = ttk.Frame(parent)
         statistics = ttk.Frame(parent)
         sort = ttk.Frame(parent)
         for row, label, variable, width in (
@@ -691,28 +696,45 @@ class App(ProjectUI, tk.Tk):
             (fill, 'Ô bắt đầu', self.fill_cell, 8),
             (fill, 'Nội dung điền', self.fill_text, 28),
             (clear, 'Ô bắt đầu', self.clear_cell, 8),
-            (attachments, 'Ô bắt đầu', self.attachment_cell, 8),
-            (folios, 'Ô bắt đầu', self.folio_cell, 8),
-            (duplicates, 'Cột thứ nhất', self.duplicate_left, 4),
-            (duplicates, 'Cột thứ hai', self.duplicate_right, 4),
-            (duplicates, 'Từ hàng', self.duplicate_first_row, 6),
-            (authors, 'Ô bắt đầu', self.author_cell, 6),
-            (authors, 'Cụm từ cần tìm', self.author_phrase, 18),
         ):
             ttk.Label(row, text=label).pack(side='left')
             entry = ttk.Entry(row, textvariable=variable, width=width, font=self.text_font)
             entry.pack(side='left', padx=(6, 12), fill='x', expand=variable is self.fill_text)
             self.controls.append(entry)
         ttk.Label(columns, text='Để trống để bỏ qua', style='Muted.TLabel').pack(side='left')
-        self.read_controls.append(self.btn(folios, 'Xuất lỗi Excel…', self.export_folio_errors))
+
+        audit_r1 = ttk.Frame(audit)
+        audit_r2 = ttk.Frame(audit)
+        audit_r3 = ttk.Frame(audit)
+        for row in (audit_r1, audit_r2, audit_r3):
+            row.pack(fill='x', pady=(2, 0))
+        for row, label, var, fields in (
+            (audit_r1, 'Số, ký hiệu', self.check_symbols, [('Ô', self.symbol_cell, 5)]),
+            (audit_r1, 'Ngày tháng', self.check_dates, [('Ô', self.date_cell, 5)]),
+            (audit_r1, 'Số tờ', self.check_folios, [('Ô', self.folio_cell, 5)]),
+            (audit_r2, 'Mã kèm theo', self.check_attachments, [('Ô', self.attachment_cell, 5)]),
+            (audit_r2, 'Tác giả khác xã', self.check_authors, [('Ô', self.author_cell, 5), ('Cụm từ', self.author_phrase, 16)]),
+            (audit_r3, 'Trùng thừa', self.check_duplicates, [('Cột', self.duplicate_left, 4), ('&', self.duplicate_right, 4), ('Từ hàng', self.duplicate_first_row, 5)]),
+        ):
+            check = ttk.Checkbutton(row, text=label, variable=var)
+            check.pack(side='left', padx=(0, 4))
+            self.controls.append(check)
+            for field_label, field_var, width in fields:
+                ttk.Label(row, text=field_label).pack(side='left')
+                entry = ttk.Entry(row, textvariable=field_var, width=width, font=self.text_font)
+                entry.pack(side='left', padx=(3, 8))
+                self.controls.append(entry)
+            if var is self.check_attachments:
+                blank_chk = ttk.Checkbutton(row, text='Tô đỏ ô trống', variable=self.highlight_blank_codes)
+                blank_chk.pack(side='left', padx=(0, 12))
+                self.controls.append(blank_chk)
+        self.read_controls.append(self.btn(audit_r3, 'Xuất lỗi Excel…',
+                                           lambda: self.export_check_errors('Xuất báo cáo kiểm tra tổng quát', 'kiem_tra_tong_quat.xlsx'),
+                                           side='right'))
         self.read_controls.append(self.btn(statistics, 'Xem thống kê', self.show_tab_statistics, accent=True))
-        for frame in (duplicates, authors):
-            self.read_controls.append(self.btn(frame, 'Xuất báo cáo Excel…', lambda: self.start_manage(True)))
-            self.manage_controls.append(self.btn(frame, 'Thực thi…', lambda: self.start_manage(False), accent=True))
         for row, label, variable in (
             (form, 'Cắt hàng trống cuối tab', self.trim),
             (clear, 'Giữ ô bắt đầu bằng “khuyết”', self.keep_khuyet),
-            (attachments, 'Tô đỏ ô trống', self.highlight_blank_codes),
             (sort, 'Sắp xếp giảm dần', self.descending),
         ):
             check = ttk.Checkbutton(row, text=label, variable=variable)
@@ -724,10 +746,7 @@ class App(ProjectUI, tk.Tk):
             (template, ('Áp dụng form mẫu',)),
             (fill, ('Điền nội dung',)),
             (clear, ('Xóa nội dung cột',)),
-            (attachments, ('Chuẩn hóa mã kèm theo',)),
-            (folios, ('Kiểm tra và chuẩn hóa số tờ',)),
-            (duplicates, (DUPLICATE_CHECK,)),
-            (authors, (AUTHOR_CHECK,)),
+            (audit, (AUDIT_CHECK,)),
             (statistics, (TAB_STATISTICS,)),
             (sort, ('Sắp xếp tab',)),
         )
@@ -735,7 +754,7 @@ class App(ProjectUI, tk.Tk):
         self.show_manage_options()
 
     def show_manage_options(self, *_):
-        if self.mode.get() in (DUPLICATE_CHECK, AUTHOR_CHECK, TAB_STATISTICS):
+        if self.mode.get() == TAB_STATISTICS:
             self.manage_actions.pack_forget()
             self.tab_edit_actions.pack_forget()
         else:
@@ -765,10 +784,8 @@ class App(ProjectUI, tk.Tk):
 
     def new_job(self):
         mode = {'Chuẩn hóa form': 'form', 'Áp dụng form mẫu': 'form', 'Điền nội dung': 'fill',
-                'Xóa nội dung cột': 'clear', 'Kiểm tra lỗi': 'scan', 'Bỏ cố định': 'unfreeze',
-                'Sắp xếp tab': 'sort', 'Chuẩn hóa mã kèm theo': 'attachment_codes',
-                'Kiểm tra và chuẩn hóa số tờ': 'folios', DUPLICATE_CHECK: 'duplicates',
-                AUTHOR_CHECK: 'authors'}[self.mode.get()]
+                'Xóa nội dung cột': 'clear', 'Bỏ cố định': 'unfreeze',
+                'Sắp xếp tab': 'sort', AUDIT_CHECK: 'audit'}[self.mode.get()]
         scope=self.scope.get(); tabs=sorted(self.remote.values(),key=lambda p:p.get('index',0)); selected=set(self.remote_tree.selection())
         ids=[p['sheetId'] for p in tabs_in_scope(tabs, scope, selected) if p['title'] != REPORT]
         if not ids: raise ValueError('Không có tab phù hợp.')
@@ -787,28 +804,43 @@ class App(ProjectUI, tk.Tk):
             parse_cell(self.fill_cell.get())
             if not self.fill_text.get().strip(): raise ValueError('Nội dung không được trống.')
             options.update(cell=self.fill_cell.get().strip(),text=self.fill_text.get())
-        if mode == 'duplicates':
-            columns = [var.get().strip().upper() for var in (self.duplicate_left, self.duplicate_right)]
-            if not all(re.fullmatch('[A-Z]{1,3}', col) for col in columns) or columns[0] == columns[1]:
-                raise ValueError('Nhập hai cột khác nhau từ A đến ZZZ, ví dụ B và D.')
-            row = self.duplicate_first_row.get().strip()
-            if not re.fullmatch('[1-9][0-9]{0,7}', row) or int(row) > 10000000:
-                raise ValueError('Hàng bắt đầu phải là số nguyên từ 1 đến 10000000.')
-            options.update(columns=columns, first_row=int(row))
-        if mode in ('clear', 'attachment_codes', 'folios', 'authors'):
-            field = {'clear': self.clear_cell, 'attachment_codes': self.attachment_cell,
-                     'folios': self.folio_cell, 'authors': self.author_cell}[mode]
-            address = field.get().strip().upper()
+        if mode == 'clear':
+            address = self.clear_cell.get().strip().upper()
             parse_cell(address)
             options['cell'] = address.replace('$', '')
-            if mode == 'clear':
-                options['keep_khuyet'] = self.keep_khuyet.get()
-            elif mode == 'attachment_codes':
-                options['highlight_blanks'] = self.highlight_blank_codes.get()
-            elif mode == 'authors':
-                options['phrase'] = self.author_phrase.get().strip()
-                if not options['phrase']:
-                    raise ValueError('Nhập tên xã hoặc cụm từ cần tìm.')
+            options['keep_khuyet'] = self.keep_khuyet.get()
+        if mode == 'audit':
+            checks = {}
+            for key, enabled, cell_var in (
+                ('symbols', self.check_symbols, self.symbol_cell),
+                ('dates', self.check_dates, self.date_cell),
+                ('folios', self.check_folios, self.folio_cell),
+                ('attachment_codes', self.check_attachments, self.attachment_cell),
+                ('authors', self.check_authors, self.author_cell),
+            ):
+                if not enabled.get():
+                    continue
+                address = cell_var.get().strip().upper()
+                parse_cell(address)
+                entry = {'cell': address.replace('$', '')}
+                if key == 'attachment_codes':
+                    entry['highlight_blanks'] = self.highlight_blank_codes.get()
+                elif key == 'authors':
+                    entry['phrase'] = self.author_phrase.get().strip()
+                    if not entry['phrase']:
+                        raise ValueError('Nhập tên xã hoặc cụm từ cần tìm.')
+                checks[key] = entry
+            if self.check_duplicates.get():
+                columns = [var.get().strip().upper() for var in (self.duplicate_left, self.duplicate_right)]
+                if not all(re.fullmatch('[A-Z]{1,3}', col) for col in columns) or columns[0] == columns[1]:
+                    raise ValueError('Nhập hai cột khác nhau từ A đến ZZZ, ví dụ B và D.')
+                row = self.duplicate_first_row.get().strip()
+                if not re.fullmatch('[1-9][0-9]{0,7}', row) or int(row) > 10000000:
+                    raise ValueError('Hàng bắt đầu phải là số nguyên từ 1 đến 10000000.')
+                checks['duplicates'] = {'columns': columns, 'first_row': int(row)}
+            if not checks:
+                raise ValueError('Chọn ít nhất một mục kiểm tra.')
+            options['checks'] = checks
         if not ids: raise ValueError('Không có tab đích.')
         return dict(sid=self.sid,account=self.account,mode=mode,options=options,ids=ids,index=0,pending=[],results={})
 
@@ -817,13 +849,27 @@ class App(ProjectUI, tk.Tk):
         options = job['options']
         if job['mode'] == 'fill':
             return f'\nGHI ĐÈ cả giá trị và công thức từ {options["cell"]} trở xuống.'
-        if job['mode'] == 'folios':
-            return f'\nChuẩn hóa số tờ và tô nền đỏ các ô lỗi từ {options["cell"]} đến hàng cuối có dữ liệu.'
-        if job['mode'] == 'attachment_codes':
-            note = f'\nChuẩn hóa mã kèm theo từ {options["cell"]} trở xuống.'
-            if options.get('highlight_blanks'):
-                note += '\nTô đỏ ô trống trong cột này đến hàng cuối có dữ liệu của tab.'
-            return note
+        if job['mode'] == 'audit':
+            checks = options.get('checks', {})
+            lines = []
+            if 'symbols' in checks:
+                lines.append(f'Kiểm tra số, ký hiệu từ {checks["symbols"]["cell"]} (tô đỏ 2 ô lỗi).')
+            if 'dates' in checks:
+                lines.append(f'Kiểm tra và chuẩn hóa ngày tháng từ {checks["dates"]["cell"]} (tô đỏ ô lỗi).')
+            if 'folios' in checks:
+                lines.append(f'Kiểm tra và chuẩn hóa số tờ từ {checks["folios"]["cell"]} (tô đỏ ô lỗi).')
+            if 'attachment_codes' in checks:
+                note = f'Chuẩn hóa mã kèm theo từ {checks["attachment_codes"]["cell"]}'
+                if checks['attachment_codes'].get('highlight_blanks'):
+                    note += ' và tô đỏ ô trống'
+                lines.append(note + '.')
+            if 'authors' in checks:
+                lines.append(f'Kiểm tra tác giả từ {checks["authors"]["cell"]} (thiếu “{checks["authors"]["phrase"]}”).')
+            if 'duplicates' in checks:
+                left, right = checks['duplicates']['columns']
+                lines.append(f'Đối chiếu trùng thừa cột {left} & {right} từ hàng {checks["duplicates"]["first_row"]}.')
+            lines.append('Xuất báo cáo Excel tổng hợp lỗi.')
+            return '\n' + '\n'.join(lines)
         if job['mode'] == 'clear':
             note = f'\nXÓA giá trị và công thức từ {options["cell"]} trở xuống.'
             if options.get('keep_khuyet'):
@@ -846,8 +892,6 @@ class App(ProjectUI, tk.Tk):
     def start_manage(self,preview):
         if self.mode.get() == TAB_STATISTICS:
             return self.show_tab_statistics()
-        if self.mode.get() in (DUPLICATE_CHECK, AUTHOR_CHECK):
-            return self.run_content_check(highlight=not preview)
         if self.busy or not self.editable or not self.sid: return
         try:
             job=self.new_job(); path=self.job_path()
@@ -855,10 +899,17 @@ class App(ProjectUI, tk.Tk):
                 old=json.loads(path.read_text(encoding='utf-8'))
                 if old.get('pending'): raise ValueError('Checkpoint có ghi chưa xác nhận. Kiểm tra Google Sheets và lưu trữ file checkpoint thủ công trước khi chạy lượt mới: '+str(path))
                 if old['index']<len(old['ids']) and not messagebox.askyesno('Lượt chưa hoàn tất','Bỏ tiến độ cũ và tạo lượt mới?'): return
+            report_path = None
             if not preview:
                 note = self.manage_confirmation(job)
                 if not messagebox.askyesno('Xác nhận',f'{self.mode.get()} — {len(job["ids"])} tab\nTrang tính: {self.sid}{note}\nNên sao lưu trước. Tiếp tục?'): return
-            self.run_manage(job,preview)
+                if job['mode'] == 'audit':
+                    report_path = filedialog.asksaveasfilename(parent=self, title=self.mode.get(),
+                                                               defaultextension='.xlsx', filetypes=[('Excel', '*.xlsx')],
+                                                               initialfile='kiem_tra_tong_quat.xlsx')
+                    if not report_path:
+                        return
+            self.run_manage(job, preview, report_path=report_path)
         except Exception as e: messagebox.showerror('Quản lý tab',str(e))
 
     def saved_job(self):
@@ -980,18 +1031,21 @@ class App(ProjectUI, tk.Tk):
             messagebox.showinfo(title, msg, parent=self)
         self.launch(work, done, 'Đang kiểm tra…', upload=True)
 
-    def export_folio_errors(self):
+    def export_check_errors(self, title, initialfile):
         if self.busy or not self.sid:
             return
         try:
             job = self.new_job()
-            dest = filedialog.asksaveasfilename(parent=self, title='Xuất lỗi số tờ',
+            dest = filedialog.asksaveasfilename(parent=self, title=title,
                                                 defaultextension='.xlsx', filetypes=[('Excel', '*.xlsx')],
-                                                initialfile='loi_so_to.xlsx')
+                                                initialfile=initialfile)
             if dest:
                 self.run_manage(job, preview=True, report_path=dest)
         except Exception as exc:
-            messagebox.showerror('Xuất lỗi số tờ', str(exc), parent=self)
+            messagebox.showerror(title, str(exc), parent=self)
+
+    def export_folio_errors(self):
+        self.export_check_errors('Xuất lỗi số tờ', 'loi_so_to.xlsx')
 
     def run_manage(self,job,preview,report_path=None):
         sid=self.sid; service=self.service; path=self.job_path()
@@ -1004,7 +1058,13 @@ class App(ProjectUI, tk.Tk):
             runner=SheetRunner(service,sid,self.stop,self.log,lambda n,total,msg:self.events.put(('progress',(n,total,msg))))
             result=runner.run(job,path,preview)
             if report_path and result['index'] == len(result['ids']):
-                write_folio_report(report_path, result)
+                if result['mode'] == 'audit':
+                    write_audit_job_report(report_path, result)
+                elif result['mode'] == 'folios':
+                    write_folio_report(report_path, result)
+                else:
+                    title = {'symbols': 'Lỗi số, ký hiệu', 'dates': 'Lỗi ngày tháng'}.get(result['mode'], 'Lỗi dữ liệu')
+                    write_issue_report(report_path, result, title)
             if preview:
                 return result, access
             return result,service.access(sid)

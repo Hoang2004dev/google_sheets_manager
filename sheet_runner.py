@@ -7,6 +7,7 @@ from pathlib import Path
 from datetime import datetime
 from platform_support import private_write
 from folio_tools import plan_folios
+from record_checks import plan_authors, plan_dates, plan_symbol_numbers
 from sheet_ops import (Plan, RED, REPORT, cell_in_grid, column_cells, column_index, consecutive_rows,
                        fmt, header_match, parse_cell, plan_attachment_codes, plan_clear_column, plan_fill,
                        plan_form, plan_scan, row_has, sort_requests, unfreeze)
@@ -242,7 +243,7 @@ class SheetRunner:
         mode=job['mode']; opt=job['options']; ids=job['ids']; total=len(ids)
         try:
             meta=self.meta()
-            column_start = parse_cell(opt['cell']) if mode in ('clear', 'attachment_codes', 'folios') else None
+            column_start = parse_cell(opt['cell']) if mode in ('clear', 'attachment_codes', 'folios', 'symbols', 'dates') else None
             template=self.template(meta[opt['template']]) if mode=='form' and opt.get('template') is not None else None
             if mode=='sort':
                 req,names=sort_requests(list(meta.values()),opt.get('descending',False),opt.get('records_only',True),ids)
@@ -288,7 +289,7 @@ class SheetRunner:
                 if column_start is not None:
                     targets = [p for p in tabs if cell_in_grid(p, *column_start)]
                     fields = 'userEnteredValue'
-                    if mode == 'folios':
+                    if mode in ('folios', 'symbols', 'dates'):
                         raw = self.values(targets, 'FORMULA')
                         fields += ',effectiveValue,formattedValue,effectiveFormat(numberFormat(type))'
                     elif mode == 'attachment_codes':
@@ -299,11 +300,43 @@ class SheetRunner:
                     elif opt.get('keep_khuyet'):
                         fields += ',effectiveValue'
                     column_grids = self.column_data(targets, opt['cell'], fields)
+                if mode == 'audit':
+                    checks = opt.get('checks', {})
+                    audit_planners = (
+                        ('symbols', 'Số, ký hiệu', plan_symbol_numbers),
+                        ('dates', 'Ngày tháng', plan_dates),
+                        ('folios', 'Số tờ', plan_folios),
+                        ('attachment_codes', 'Mã kèm theo', plan_attachment_codes),
+                        ('authors', 'Tác giả khác xã', plan_authors),
+                    )
+                    active_column_checks = [(k, label, fn, checks[k]) for k, label, fn in audit_planners if k in checks]
+                    if active_column_checks:
+                        raw = self.values(tabs, 'FORMULA')
+                    audit_grids = {}
+                    for key, _, _, cfg in active_column_checks:
+                        start = parse_cell(cfg['cell'])
+                        targets = [p for p in tabs if cell_in_grid(p, *start)]
+                        fields = 'userEnteredValue,effectiveValue,formattedValue,effectiveFormat(numberFormat(type))'
+                        audit_grids[key] = self.column_data(targets, cfg['cell'], fields)
                 plans=[]; count=0; size=0
                 for i in chunk:
                     p=meta.get(i); name=p['title'] if p else str(i)
                     try:
                         if p not in tabs: plan=Plan(i,name,'Tab mất/không phải lưới/báo cáo',[],'BỎ QUA')
+                        elif mode=='audit':
+                            if not active_column_checks:
+                                plan = Plan(i, name, 'Chờ kiểm tra trùng thừa', [])
+                            else:
+                                requests = []; issues = []; details = []; statuses = []
+                                for key, label, fn, cfg in active_column_checks:
+                                    sub = fn(p, audit_grids[key].get(i, {}), cfg, raw.get(i, []))
+                                    statuses.append(sub.status)
+                                    details.append(f'{label}: {sub.detail}')
+                                    requests.extend(sub.requests)
+                                    for issue in sub.issues:
+                                        issues.append({**issue, 'category': label})
+                                status_val = 'BỎ QUA' if all(s == 'BỎ QUA' for s in statuses) else 'OK'
+                                plan = Plan(i, name, ' | '.join(details), requests, status_val, issues)
                         elif mode=='form':
                             plan = plan_form(p, raw[i], shown[i], opt, template, text_styles=form_styles.get(i))
                         elif mode=='fill': plan=plan_fill(p,raw[i],opt)
@@ -312,18 +345,35 @@ class SheetRunner:
                             plan = plan_attachment_codes(p, column_grids.get(i, {}), opt, raw.get(i, []))
                         elif mode=='folios':
                             plan = plan_folios(p, column_grids.get(i, {}), opt, raw.get(i, []))
+                        elif mode=='symbols':
+                            plan = plan_symbol_numbers(p, column_grids.get(i, {}), opt, raw.get(i, []))
+                        elif mode=='dates':
+                            plan = plan_dates(p, column_grids.get(i, {}), opt, raw.get(i, []))
                         elif mode=='scan': plan=plan_scan(p,raw[i],shown[i])
                         elif mode=='unfreeze': plan=Plan(i,name,'Bỏ cố định hàng/cột',[unfreeze(i)])
                         else: raise ValueError('Chế độ không hợp lệ')
                     except Exception as e: plan=Plan(i,name,str(e),[],'LỖI')
                     n=len(plan.requests); b=len(json.dumps(plan.requests,ensure_ascii=False).encode('utf-8'))
-                    if (n>1200 or b>1800000) and not (preview and mode=='folios'):
+                    if (n>1200 or b>1800000) and not (preview and mode in ('folios', 'symbols', 'dates', 'audit')):
                         plan = Plan(i, name, 'Lô một tab quá lớn; không chia thao tác cấu trúc giữa các request',
                                     [], 'LỖI', plan.issues)
                         n=b=0
                     if plans and (count+n>1200 or size+b>1800000): commit(plans); plans=[]; count=size=0
                     plans.append(plan); count+=n; size+=b
                 if plans: commit(plans)
+            if mode == 'audit' and 'duplicates' in opt.get('checks', {}) and job['index'] == total:
+                dup = opt['checks']['duplicates']
+                groups, dup_skipped = self.find_duplicates(ids, dup['columns'], dup['first_row'])
+                job['duplicate_groups'] = groups
+                job['duplicate_skipped'] = dup_skipped
+                if not preview and groups:
+                    rows_by_tab = {}
+                    for group in groups:
+                        for gid, _, row, _, _ in group:
+                            rows_by_tab.setdefault(gid, []).append(row)
+                    self.highlight_rows(rows_by_tab, None)
+                self.log(f'Trùng thừa: {len(groups)} nhóm trùng.')
+                save()
             return job
         except Stopped:
             self.log('Đã dừng an toàn. Có thể tiếp tục từ checkpoint.'); return job

@@ -169,7 +169,7 @@ def test_clear_column_job_uses_start_cell_and_checkbox(tmp_path):
             app.destroy()
 
 
-def test_attachment_codes_job_uses_its_own_start_cell(tmp_path):
+def test_audit_mode_default_checks_custom_cells_and_switching(tmp_path):
     from tkinter import ttk
 
     with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
@@ -181,34 +181,37 @@ def test_attachment_codes_job_uses_its_own_start_cell(tmp_path):
         try:
             app.apply_access('project', ('Dự án', {'1-1': {'sheetId': 5, 'title': '1-1'}}, True, 'OK'))
             app.manage_toggle.invoke()
-            app.mode.set('Chuẩn hóa mã kèm theo')
+            app.mode.set(mod.AUDIT_CHECK)
             app.update()
             frame = next(f for f, modes in app.manage_options if app.mode.get() in modes)
             assert frame.winfo_ismapped()
             job = app.new_job()
-            assert job['mode'] == 'attachment_codes' and job['options']['cell'] == 'H5'
-            assert not job['options']['highlight_blanks']
-            check = next(widget for widget in frame.winfo_children() if isinstance(widget, ttk.Checkbutton))
-            assert check.cget('text') == 'Tô đỏ ô trống'
-            check.invoke()
-            entry = next(widget for widget in frame.winfo_children() if isinstance(widget, ttk.Entry))
-            entry.delete(0, 'end')
-            entry.insert(0, '$aa$9')
+            assert job['mode'] == 'audit'
+            checks = job['options']['checks']
+            assert checks['symbols'] == {'cell': 'B5'}
+            assert checks['dates'] == {'cell': 'C5'}
+            assert checks['folios'] == {'cell': 'F5'}
+            assert checks['attachment_codes'] == {'cell': 'H5', 'highlight_blanks': False}
+            assert 'authors' not in checks and 'duplicates' not in checks
+
+            app.attachment_cell.set('$aa$9')
+            app.highlight_blank_codes.set(True)
+            app.folio_cell.set('$ab$10')
             job = app.new_job()
-            assert job['options']['cell'] == 'AA9'
-            assert job['options']['highlight_blanks']
-            assert 'từ AA9 trở xuống' in app.manage_confirmation(job)
-            assert 'Tô đỏ ô trống' in app.manage_confirmation(job)
-            assert app.clear_cell.get() == 'G5'
+            assert job['options']['checks']['attachment_codes'] == {'cell': 'AA9', 'highlight_blanks': True}
+            assert job['options']['checks']['folios'] == {'cell': 'AB10'}
+            note = app.manage_confirmation(job)
+            assert 'từ AA9' in note and 'tô đỏ ô trống' in note and 'từ AB10' in note
+
             app.mode.set('Xóa nội dung cột')
             app.update()
-            assert not check.winfo_ismapped()
-            assert 'highlight_blanks' not in app.new_job()['options']
+            assert not frame.winfo_ismapped()
+            assert 'checks' not in app.new_job()['options']
         finally:
             app.destroy()
 
 
-def test_folio_job_and_excel_button_use_custom_address(tmp_path):
+def test_audit_export_excel_works_with_read_only_access(tmp_path):
     from tkinter import ttk
 
     with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
@@ -218,32 +221,27 @@ def test_folio_job_and_excel_button_use_custom_address(tmp_path):
         except tk.TclError as exc:
             pytest.skip(str(exc))
         try:
-            app.apply_access('project', ('Dự án', {'1': {'sheetId': 9, 'title': '1'}}, True, 'OK'))
+            app.apply_access('project', ('Dự án', {'1': {'sheetId': 9, 'title': '1'}}, False, 'Chỉ đọc'))
             app.update_buttons()
             app.manage_toggle.invoke()
-            app.mode.set('Kiểm tra và chuẩn hóa số tờ')
+            app.mode.set(mod.AUDIT_CHECK)
             app.update()
             frame = next(f for f, modes in app.manage_options if app.mode.get() in modes)
-            assert frame.winfo_ismapped()
-            assert app.new_job()['options']['cell'] == 'F5'
-            app.folio_cell.set('$aa$9')
-            export = next(w for w in frame.winfo_children() if isinstance(w, ttk.Button))
-            dest = str(tmp_path / 'loi.xlsx')
-            with patch.object(mod.filedialog, 'asksaveasfilename', return_value=dest), patch.object(app, 'run_manage') as run:
+            export = next(w for row in frame.winfo_children() for w in row.winfo_children()
+                          if isinstance(w, ttk.Button) and w.cget('text') == 'Xuất lỗi Excel…')
+            assert not export.instate(['disabled'])
+            dest = str(tmp_path / 'audit.xlsx')
+            with patch.object(mod.filedialog, 'asksaveasfilename', return_value=dest), \
+                    patch.object(app, 'run_manage') as run:
                 export.invoke()
             job, = run.call_args.args
-            assert job['ids'] == [9] and job['mode'] == 'folios' and job['options']['cell'] == 'AA9'
+            assert job['ids'] == [9] and job['mode'] == 'audit'
             assert run.call_args.kwargs == {'preview': True, 'report_path': dest}
-            assert 'tô nền đỏ' in app.manage_confirmation(job)
         finally:
             app.destroy()
 
 
-def test_duplicate_report_controls_work_with_read_only_access(tmp_path):
-    from tkinter import ttk
-    from unittest.mock import Mock
-    from openpyxl import load_workbook
-
+def test_audit_validation_for_authors_duplicates_and_empty_selection(tmp_path):
     with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
                         TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
         try:
@@ -251,17 +249,18 @@ def test_duplicate_report_controls_work_with_read_only_access(tmp_path):
         except tk.TclError as exc:
             pytest.skip(str(exc))
         try:
-            app.service = Mock()
-            app.apply_access('project', ('Hồ sơ', {'1': {'sheetId': 5, 'title': '1'}}, False, 'Chỉ đọc'))
-            app.update_buttons()
+            app.apply_access('project', ('Hồ sơ', {'1': {'sheetId': 5, 'title': '1'}}, True, 'OK'))
             app.manage_toggle.invoke()
-            app.mode.set('Kiểm tra trùng thừa')
+            app.mode.set(mod.AUDIT_CHECK)
             app.update()
-            panel = next(f for f, modes in app.manage_options if app.mode.get() in modes)
-            assert panel.winfo_ismapped()
-            assert not app.manage_actions.winfo_ismapped() and not app.tab_edit_actions.winfo_ismapped()
-            assert app.new_job()['options']['columns'] == ['B', 'D']
-            assert app.new_job()['options']['first_row'] == 5
+
+            app.check_authors.set(True)
+            with pytest.raises(ValueError, match='cụm từ'):
+                app.new_job()
+            app.author_phrase.set('Trung Dũng')
+            assert app.new_job()['options']['checks']['authors'] == {'cell': 'E5', 'phrase': 'Trung Dũng'}
+
+            app.check_duplicates.set(True)
             app.duplicate_right.set('b')
             with pytest.raises(ValueError, match='hai cột'):
                 app.new_job()
@@ -270,54 +269,18 @@ def test_duplicate_report_controls_work_with_read_only_access(tmp_path):
             with pytest.raises(ValueError, match='Hàng bắt đầu'):
                 app.new_job()
             app.duplicate_first_row.set('8')
-            app.scope.set('Tab đã chọn')
-            app.remote_tree.selection_set('5')
-            buttons = {w.cget('text'): w for w in panel.winfo_children() if isinstance(w, ttk.Button)}
-            button = buttons['Xuất báo cáo Excel…']
-            execute = buttons['Thực thi…']
-            assert not button.instate(['disabled'])
-            assert execute.instate(['disabled'])
-            path = tmp_path / 'trung_thua.xlsx'
-            with patch.object(mod.filedialog, 'asksaveasfilename', return_value=str(path)), \
-                    patch.object(mod, 'SheetRunner') as runner, patch.object(app, 'launch') as launch:
-                runner.return_value.find_duplicates.return_value = ([], [])
-                button.invoke()
-                work = launch.call_args.args[0]
-                assert '0 nhóm trùng' in work()
-                runner.return_value.find_duplicates.assert_called_once_with([5], ['B', 'AA'], 8)
-                runner.return_value.run.assert_not_called()
-                app.service.write.assert_not_called()
-            assert not app.job_path().exists()
-            book = load_workbook(path)
-            assert book.active['E1'].value == 'Cột AA'
-            book.close()
-            app.editable = True
-            app.update_buttons()
-            assert not execute.instate(['disabled'])
-            app.service.access.return_value = ('Hồ sơ', {}, True, 'OK')
-            with patch.object(mod.messagebox, 'askyesno', return_value=True), \
-                    patch.object(mod.filedialog, 'asksaveasfilename') as save, \
-                    patch.object(mod, 'SheetRunner') as runner, patch.object(app, 'launch') as launch:
-                runner.return_value.find_duplicates.return_value = (
-                    [[(5, '1', 8, 'ABC', 'XYZ'), (5, '1', 10, 'abc', 'xyz')]], [])
-                runner.return_value.highlight_rows.return_value = 2
-                execute.invoke()
-                assert 'Đã tô đỏ 2 dòng' in launch.call_args.args[0]()
-                runner.return_value.find_duplicates.assert_called_once_with([5], ['B', 'AA'], 8)
-                runner.return_value.highlight_rows.assert_called_once_with({5: [8, 10]}, None)
-                save.assert_not_called()
-            app.mode.set('Chuẩn hóa form')
-            app.update()
-            assert app.manage_actions.winfo_ismapped() and not panel.winfo_ismapped()
+            assert app.new_job()['options']['checks']['duplicates'] == {'columns': ['B', 'AA'], 'first_row': 8}
+
+            for var in (app.check_symbols, app.check_dates, app.check_folios,
+                        app.check_attachments, app.check_authors, app.check_duplicates):
+                var.set(False)
+            with pytest.raises(ValueError, match='ít nhất một mục'):
+                app.new_job()
         finally:
             app.destroy()
 
 
-def test_author_execute_exports_and_colors_the_same_cells(tmp_path):
-    from tkinter import ttk
-    from unittest.mock import Mock
-    from openpyxl import load_workbook
-
+def test_audit_execute_prompts_for_report_path_and_runs_write(tmp_path):
     with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
                         TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
         try:
@@ -325,41 +288,19 @@ def test_author_execute_exports_and_colors_the_same_cells(tmp_path):
         except tk.TclError as exc:
             pytest.skip(str(exc))
         try:
-            app.service = Mock()
             app.apply_access('project', ('Hồ sơ', {'1': {'sheetId': 7, 'title': '1'}}, True, 'OK'))
             app.update_buttons()
             app.manage_toggle.invoke()
-            app.mode.set('Báo cáo tác giả khác xã')
+            app.mode.set(mod.AUDIT_CHECK)
             app.update()
-            with pytest.raises(ValueError, match='cụm từ'):
-                app.new_job()
-            app.author_phrase.set('Trung Dũng')
-            assert app.new_job()['options']['cell'] == 'E5'
-            app.author_cell.set('$g$9')
-            panel = next(f for f, modes in app.manage_options if app.mode.get() in modes)
-            buttons = {w.cget('text'): w for w in panel.winfo_children() if isinstance(w, ttk.Button)}
-            dest = tmp_path / 'xa.xlsx'
-            app.service.access.return_value = ('Hồ sơ', {}, True, 'OK')
-            issues = [(7, '1', 'G11', 'Xã khác', 'Thiếu cụm từ “Trung Dũng”.')]
+            dest = str(tmp_path / 'tong_quat.xlsx')
             with patch.object(mod.messagebox, 'askyesno', return_value=True), \
-                    patch.object(mod.filedialog, 'asksaveasfilename', return_value=str(dest)), \
-                    patch.object(mod, 'SheetRunner') as runner, patch.object(app, 'launch') as launch:
-                runner.return_value.find_author_issues.return_value = (issues, [])
-                runner.return_value.highlight_rows.return_value = 1
-                buttons['Thực thi…'].invoke()
-                assert 'Đã tô đỏ 1 ô' in launch.call_args.args[0]()
-                runner.return_value.find_author_issues.assert_called_once_with([7], 'G9', 'Trung Dũng')
-                runner.return_value.highlight_rows.assert_called_once_with({7: [11]}, 6)
-                book = load_workbook(dest)
-                assert book.active['B2'].value == 'G11'
-                book.close()
-                runner.return_value.reset_mock()
-                app.editable = False
-                app.update_buttons()
-                assert buttons['Thực thi…'].instate(['disabled'])
-                buttons['Xuất báo cáo Excel…'].invoke()
-                assert 'Đã lưu báo cáo' in launch.call_args.args[0]()
-                runner.return_value.highlight_rows.assert_not_called()
+                    patch.object(mod.filedialog, 'asksaveasfilename', return_value=dest), \
+                    patch.object(app, 'run_manage') as run:
+                app.start_manage(False)
+            job, preview = run.call_args.args
+            assert job['mode'] == 'audit' and preview is False
+            assert run.call_args.kwargs == {'report_path': dest}
         finally:
             app.destroy()
 

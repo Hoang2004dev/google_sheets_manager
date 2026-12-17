@@ -407,8 +407,8 @@ def attachment_code_update(data):
 
     codes = []
     for part in parts:
-        # A lone lowercase suffix belongs to its digit. Whole words belong to the label.
-        for token in re.findall(r'[0-9](?:[a-z](?![^\W\d_]))?|[^0-9]+', part):
+        # A lone lowercase suffix belongs to its digit(s). Whole words belong to the label.
+        for token in re.findall(r'[0-9]+(?:[a-z](?![^\W\d_]))?|[^0-9]+', part):
             token = token.strip()
             if not token:
                 continue
