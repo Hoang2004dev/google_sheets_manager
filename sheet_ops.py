@@ -3,6 +3,7 @@ import re
 import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass, field
+from datetime import date
 from core import natural
 
 WIDTHS = (55, 140, 115, 470, 120, 95, 105)
@@ -99,6 +100,17 @@ def rng(i, r0,r1,c0,c1):
     return dict(sheetId=i,startRowIndex=r0,endRowIndex=r1,startColumnIndex=c0,endColumnIndex=c1)
 
 
+def consecutive_rows(rows):
+    block = []
+    for row in rows:
+        if block and row != block[-1] + 1:
+            yield block
+            block = []
+        block.append(row)
+    if block:
+        yield block
+
+
 def props(i, fields, **kw):
     return {'updateSheetProperties': {'properties':dict(sheetId=i,**kw),'fields':fields}}
 
@@ -152,6 +164,7 @@ class Plan:
     detail: str
     requests: list = field(default_factory=list)
     status: str = 'OK'
+    issues: list = field(default_factory=list)
 
 
 def black_text_override(text_format):
@@ -311,28 +324,36 @@ def plan_fill(p, raw, options):
     return Plan(i,name,f'{options["cell"]}: {last-r} ô', [val(rng(i,r,last,c,c+1),options['text'])])
 
 
+def cell_in_grid(p, row, column):
+    return row < p['gridProperties']['rowCount'] and column < p['gridProperties']['columnCount']
+
+
+def column_cells(grid, first_row, column):
+    rows = grid.get('rowData', [])
+    if rows and (grid.get('startRow', 0), grid.get('startColumn', 0)) != (first_row, column):
+        raise ValueError('API trả sai vùng cột cần đọc')
+    for row, data in enumerate(rows, start=first_row):
+        cells = data.get('values', [])
+        if cells:
+            yield row, cells[0]
+
+
 def plan_clear_column(p, grid, options):
     sheet_id, name = p['sheetId'], p['title']
     address = options['cell']
     first_row, column = parse_cell(address)
-    size = p['gridProperties']
-    if column >= size['columnCount'] or first_row >= size['rowCount']:
+    if not cell_in_grid(p, first_row, column):
         return Plan(sheet_id, name, f'Ô bắt đầu {address} nằm ngoài tab', [], 'BỎ QUA')
-
-    rows = grid.get('rowData', [])
-    if rows and (grid.get('startRow', 0), grid.get('startColumn', 0)) != (first_row, column):
-        raise ValueError('API trả sai vùng cột cần xóa')
 
     keep_khuyet = options.get('keep_khuyet', False)
     ranges = []
     cleared = kept = 0
-    for row, data in enumerate(rows, start=first_row):
-        cells = data.get('values', [])
-        entered = cells[0].get('userEnteredValue') if cells else None
+    for row, data in column_cells(grid, first_row, column):
+        entered = data.get('userEnteredValue')
         if not entered:
             continue
         if keep_khuyet:
-            text = cells[0].get('effectiveValue', entered).get('stringValue', '')
+            text = data.get('effectiveValue', entered).get('stringValue', '')
             if re.match(r'khuyết\b', unicodedata.normalize('NFC', text.lstrip()).casefold()):
                 kept += 1
                 continue
@@ -349,6 +370,103 @@ def plan_clear_column(p, grid, options):
     detail = f'Từ {address} trở xuống, xóa {cleared} ô'
     if keep_khuyet:
         detail += f', giữ {kept} ô bắt đầu bằng “khuyết”'
+    return Plan(sheet_id, name, detail, requests)
+
+
+def attachment_code_update(data):
+    """Return replacement text only for cells that need a repair."""
+    entered = data.get('userEnteredValue', {})
+    if 'numberValue' in entered:
+        number = entered['numberValue']
+        kind = data.get('effectiveFormat', {}).get('numberFormat', {}).get('type', 'NUMBER')
+        if kind in ('DATE', 'DATE_TIME'):
+            # Preserve the displayed day/month order, including for two-digit years.
+            match = re.fullmatch(r'0?([1-9])\s*([,/.-])\s*0?([1-9])\s*\2\s*(?:20)?0([0-9])',
+                                 data.get('formattedValue', '').strip())
+            if match:
+                first, second, last = map(int, match.group(1, 3, 4))
+                epoch = date(1899, 12, 30)
+                if any((date(2000 + last, month, day) - epoch).days == number
+                       for month, day in ((first, second), (second, first))):
+                    return f'{first}, {second}, {last}'
+            return None
+        if kind != 'NUMBER' or number != int(number) or number < 10:
+            return None
+        text = str(int(number))
+    elif 'stringValue' in entered:
+        text = entered['stringValue']
+    else:
+        return None
+
+    parts = [part.strip() for part in unicodedata.normalize('NFC', text).split(',')]
+    if (len(parts) == 3 and all(re.fullmatch(r'0?[1-9]', part) for part in parts[:2])
+            and re.fullmatch(r'(?:19|20)[0-9]{2}', parts[2])):
+        if not parts[2].startswith('200'):
+            return None
+        return f'{int(parts[0])}, {int(parts[1])}, {parts[2][-1]}'
+
+    codes = []
+    for part in parts:
+        # A lone lowercase suffix belongs to its digit. Whole words belong to the label.
+        for token in re.findall(r'[0-9](?:[a-z](?![^\W\d_]))?|[^0-9]+', part):
+            token = token.strip()
+            if not token:
+                continue
+            if not token[0].isdigit() and not all(word.isalpha() for word in token.split()):
+                return None
+            codes.append(token)
+    if not codes or (codes == parts and not re.search(r',\S', text)):
+        return None
+    return ', '.join(codes)
+
+
+def blank_column_ranges(grid, first_row, column, end_row):
+    start = first_row
+    for row, data in column_cells(grid, first_row, column):
+        if row >= end_row:
+            break
+        value = data.get('userEnteredValue') or data.get('effectiveValue', {})
+        if any(has(v) for v in value.values()):
+            if start < row:
+                yield start, row
+            start = row + 1
+    if start < end_row:
+        yield start, end_row
+
+
+def plan_attachment_codes(p, grid, options, raw=()):
+    sheet_id, name = p['sheetId'], p['title']
+    address = options['cell']
+    first_row, column = parse_cell(address)
+    if not cell_in_grid(p, first_row, column):
+        return Plan(sheet_id, name, f'Ô bắt đầu {address} nằm ngoài tab', [], 'BỎ QUA')
+
+    requests = []
+    changed = 0
+    previous = None
+    for row, data in column_cells(grid, first_row, column):
+        replacement = attachment_code_update(data)
+        if replacement is None:
+            continue
+        if previous != row - 1:
+            rows = []
+            requests.append({'updateCells': {
+                'start': {'sheetId': sheet_id, 'rowIndex': row, 'columnIndex': column},
+                'rows': rows, 'fields': 'userEnteredValue',
+            }})
+        rows.append({'values': [{'userEnteredValue': {'stringValue': replacement}}]})
+        changed += 1
+        previous = row
+    detail = f'Từ {address} trở xuống, chuẩn hóa {changed} ô'
+    if options.get('highlight_blanks'):
+        # The last record may have data only in another column.
+        end_row = next((r + 1 for r in reversed(range(first_row, len(raw))) if row_has(raw[r])), first_row)
+        blanks = 0
+        for start, end in blank_column_ranges(grid, first_row, column, end_row):
+            requests.append(fmt(rng(sheet_id, start, end, column, column + 1),
+                                {'backgroundColorStyle': {'rgbColor': RED}}, ['backgroundColorStyle']))
+            blanks += end - start
+        detail += f', tô đỏ {blanks} ô trống'
     return Plan(sheet_id, name, detail, requests)
 
 

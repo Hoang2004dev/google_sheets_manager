@@ -2,9 +2,10 @@
 import json
 import re
 import uuid
+from collections import Counter
 from core import natural
 from platform_support import private_write
-from sheet_ops import has, parse_cell, props
+from sheet_ops import has, parse_cell, props, record_name
 
 
 def save_json(path, value):
@@ -23,6 +24,52 @@ def clean_name(name, remove='', normalize=True):
         name = re.sub(r'(?<=\d)\s*[-–—−]\s*(?=\d)', '-', name)
         name = re.sub(r'(?<=\d)\s*[, .]\s*(?=\d)', lambda m: '.' if ',' in m[0] or '.' in m[0] else ' ', name)
     return name.strip()
+
+
+def tab_color(tab):
+    style = tab.get('tabColorStyle', {})
+    rgb = style.get('rgbColor', tab.get('tabColor'))
+    if rgb is None:
+        return style.get('themeColor')
+    return '#' + ''.join(f'{round(rgb.get(channel, 0) * 255):02X}' for channel in ('red', 'green', 'blue'))
+
+
+COLOR_NAMES = {
+    '#000000': 'Đen', '#FFFFFF': 'Trắng', '#FF0000': 'Đỏ', '#FF9900': 'Cam',
+    '#FFFF00': 'Vàng', '#00FF00': 'Xanh lá', '#00FFFF': 'Xanh ngọc', '#0000FF': 'Xanh dương',
+    '#9900FF': 'Tím', '#FF00FF': 'Hồng tím', '#808080': 'Xám',
+}
+
+
+def tab_color_label(color):
+    if color is None:
+        return 'Không màu'
+    return COLOR_NAMES.get(color, color if color.startswith('#') else f'Chủ đề {color}')
+
+
+def tab_statistics(tabs):
+    colors = Counter()
+    numbers = set()
+    for tab in tabs:
+        colors[tab_color(tab)] += 1
+        match = re.fullmatch(r'(?:[0-9]+\s*[-–—−]\s*)?([0-9]+)', tab['title'].strip())
+        if match and (number := int(match[1])) > 0:
+            numbers.add(number)
+    missing = []
+    last = 0
+    for number in sorted(numbers):
+        if number > last + 1:
+            missing.append((last + 1, number - 1))
+        last = number
+    return colors, last, missing
+
+
+def tabs_in_scope(tabs, scope, selected):
+    if scope == 'Tab đã chọn':
+        return [tab for tab in tabs if str(tab['sheetId']) in selected]
+    if scope == 'Tab hồ sơ dạng số':
+        return [tab for tab in tabs if record_name(tab['title'])]
+    return list(tabs)
 
 
 def check_title(name):

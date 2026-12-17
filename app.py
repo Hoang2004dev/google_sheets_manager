@@ -3,6 +3,7 @@ import csv
 import json
 import os
 import queue
+import re
 import threading
 import tkinter as tk
 import webbrowser
@@ -11,17 +12,23 @@ from datetime import datetime
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
 from sheet_ops import (DEFAULT_FORM_DELETE_FROM, DEFAULT_FORM_HIDE_FROM, WIDTHS, REPORT,
-                       form_columns, parse_cell, record_name)
-from sheet_runner import SheetRunner
+                       form_columns, parse_cell)
+from sheet_runner import SheetRunner, Stopped
+from folio_tools import write_folio_report
+from excel_reports import write_cell_issue_report, write_duplicate_report
 from core import scan, classify, spreadsheet_id
 from google_service import login
 from project_ui import AUTO_SYNC_MS, ProjectUI
+from project_tools import tab_color, tab_color_label, tab_statistics, tabs_in_scope
 from platform_support import ensure_data_directory, open_directory, private_write
 
 DATA = ensure_data_directory()
 TOKEN = DATA / 'token.json'
 CONFIG = DATA / 'config.json'
 LOG = DATA / 'activity.log'
+DUPLICATE_CHECK = 'Kiểm tra trùng thừa'
+AUTHOR_CHECK = 'Báo cáo tác giả khác xã'
+TAB_STATISTICS = 'Thống kê màu và hồ sơ thiếu'
 FILTERS = ['Tất cả', 'Chưa có', 'Đã có', 'Có một phần', 'Trùng nội bộ', 'Lỗi file', 'Chưa đối chiếu']
 POLICY_LABELS = {
     'Chặn tệp trùng tab': 'skip',
@@ -53,8 +60,9 @@ LARGE_TABLE_ROWS = 500
 
 class TableRows:
     """Keep row IDs stable and apply filters by attaching existing items."""
-    def __init__(self, tree):
+    def __init__(self, tree, tree_column=False):
         self.tree = tree
+        self.tree_column = tree_column
         self.rows = {}
         self.visible = ()
 
@@ -68,11 +76,14 @@ class TableRows:
         # Pass Tcl lists directly to avoid formatting every cell twice.
         for iid, (values, tags) in rows.items():
             previous = self.rows.get(iid)
+            if previous == (values, tags):
+                continue
+            options = ('-text', values[0], '-values', values[1:]) if self.tree_column else ('-values', values)
             if previous is None:
-                call(widget, 'insert', '', 'end', '-id', iid, '-values', values, '-tags', tags)
+                call(widget, 'insert', '', 'end', '-id', iid, *options, '-tags', tags)
                 self.visible = None
-            elif previous != (values, tags):
-                call(widget, 'item', iid, '-values', values, '-tags', tags)
+            else:
+                call(widget, 'item', iid, *options, '-tags', tags)
         self.rows = rows
 
     def show(self, items):
@@ -579,6 +590,7 @@ class App(ProjectUI, tk.Tk):
         scope_bar = ttk.Frame(parent, style='Sheets.PaneHeader.TFrame', padding=(7, 4))
         scope_bar.grid(row=4, column=0, sticky='ew')
         panel = self.manage_panel = ttk.Frame(parent, style='Card.TFrame', padding=(7, 4))
+        self.manage_actions = ttk.Frame(panel)
         self.manage_bar(panel, scope_bar)
         self.stats = tk.StringVar(value='Chưa đếm dòng')
         ttk.Label(scope_bar, textvariable=self.stats, style='Sheets.PaneMeta.TLabel', width=1).pack(
@@ -586,8 +598,9 @@ class App(ProjectUI, tk.Tk):
 
         self.manage_toggle = self.btn(scope_bar, 'Quản lý tab…', self.toggle_sheet_management,
                                       side='right', locked=False)
+        self.tab_swatches = {}
         self.remote_tree = self.table(parent, 3, [
-            ('n', 'STT', 43), ('name', 'Tên tab', 181), ('state', 'Hiển thị', 74),
+            ('#0', 'Màu tab', 120), ('n', 'STT', 43), ('name', 'Tên tab', 181), ('state', 'Hiển thị', 74),
             ('rows', 'Số dòng', 69), ('gid', 'GID', 115), ('size', 'Kích thước lưới', 134)])
         self.remote_tree.tag_configure('alternate', background='#F3F8FB')
         self.remote_tree.tag_configure('hidden', background='#EEF2F5', foreground=MUTED)
@@ -602,8 +615,7 @@ class App(ProjectUI, tk.Tk):
             wraplength=max(1, e.width - 32)), add='+')
         self.render_remote()
 
-        actions = ttk.Frame(panel)
-        actions.pack(side='bottom', fill='x', pady=(4, 0))
+        actions = self.manage_actions
         for label, command in (
             ('Xuất báo cáo', self.export_manage_report), ('Chạy lại lỗi', self.retry_manage),
             ('Tiếp tục', self.resume_manage),
@@ -631,30 +643,45 @@ class App(ProjectUI, tk.Tk):
         self.fill_cell = tk.StringVar(value='E5')
         self.fill_text = tk.StringVar()
         self.clear_cell = tk.StringVar(value='G5')
+        self.attachment_cell = tk.StringVar(value='H5')
+        self.folio_cell = tk.StringVar(value='F5')
+        self.duplicate_left = tk.StringVar(value='B')
+        self.duplicate_right = tk.StringVar(value='D')
+        self.duplicate_first_row = tk.StringVar(value='5')
+        self.author_cell = tk.StringVar(value='E5')
+        self.author_phrase = tk.StringVar()
+        self.highlight_blank_codes = tk.BooleanVar(value=False)
         self.keep_khuyet = tk.BooleanVar(value=False)
         self.descending = tk.BooleanVar(value=False)
 
         bar = ttk.Frame(parent)
         bar.pack(fill='x')
         for row, label, variable, values in (
-            (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Điền nội dung',
+            (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Chuẩn hóa mã kèm theo',
+                                         'Kiểm tra và chuẩn hóa số tờ', DUPLICATE_CHECK, AUTHOR_CHECK, TAB_STATISTICS, 'Điền nội dung',
                                          'Xóa nội dung cột', 'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
             (scope_bar, 'Phạm vi', self.scope, ('Tab hồ sơ dạng số', 'Tab đã chọn', 'Tất cả tab')),
         ):
             label_style = 'Sheets.PaneMeta.TLabel' if row is scope_bar else 'TLabel'
             ttk.Label(row, text=label, style=label_style).pack(side='left')
             select = ttk.Combobox(row, textvariable=variable, values=values, state='readonly',
-                                  width=16 if row is scope_bar else 20, font=self.text_font)
+                                  width=16 if row is scope_bar else 28, font=self.text_font)
             select.pack(side='left', padx=(5, 6))
             self.controls.append(select)
-        self.manage_controls.append(self.btn(bar, 'Đổi tên tab…', self.rename_tab, side='right'))
-        self.manage_controls.append(self.btn(bar, 'Xóa tab…', self.delete_remote_sheets, side='right'))
+        self.tab_edit_actions = ttk.Frame(bar)
+        self.manage_controls.append(self.btn(self.tab_edit_actions, 'Đổi tên tab…', self.rename_tab, side='right'))
+        self.manage_controls.append(self.btn(self.tab_edit_actions, 'Xóa tab…', self.delete_remote_sheets, side='right'))
 
         form = ttk.Frame(parent)
         columns = ttk.Frame(parent)
         template = ttk.Frame(parent)
         fill = ttk.Frame(parent)
         clear = ttk.Frame(parent)
+        attachments = ttk.Frame(parent)
+        folios = ttk.Frame(parent)
+        duplicates = ttk.Frame(parent)
+        authors = ttk.Frame(parent)
+        statistics = ttk.Frame(parent)
         sort = ttk.Frame(parent)
         for row, label, variable, width in (
             (form, 'Rộng A:G (px)', self.widths, 26),
@@ -664,15 +691,28 @@ class App(ProjectUI, tk.Tk):
             (fill, 'Ô bắt đầu', self.fill_cell, 8),
             (fill, 'Nội dung điền', self.fill_text, 28),
             (clear, 'Ô bắt đầu', self.clear_cell, 8),
+            (attachments, 'Ô bắt đầu', self.attachment_cell, 8),
+            (folios, 'Ô bắt đầu', self.folio_cell, 8),
+            (duplicates, 'Cột thứ nhất', self.duplicate_left, 4),
+            (duplicates, 'Cột thứ hai', self.duplicate_right, 4),
+            (duplicates, 'Từ hàng', self.duplicate_first_row, 6),
+            (authors, 'Ô bắt đầu', self.author_cell, 6),
+            (authors, 'Cụm từ cần tìm', self.author_phrase, 18),
         ):
             ttk.Label(row, text=label).pack(side='left')
             entry = ttk.Entry(row, textvariable=variable, width=width, font=self.text_font)
             entry.pack(side='left', padx=(6, 12), fill='x', expand=variable is self.fill_text)
             self.controls.append(entry)
         ttk.Label(columns, text='Để trống để bỏ qua', style='Muted.TLabel').pack(side='left')
+        self.read_controls.append(self.btn(folios, 'Xuất lỗi Excel…', self.export_folio_errors))
+        self.read_controls.append(self.btn(statistics, 'Xem thống kê', self.show_tab_statistics, accent=True))
+        for frame in (duplicates, authors):
+            self.read_controls.append(self.btn(frame, 'Xuất báo cáo Excel…', lambda: self.start_manage(True)))
+            self.manage_controls.append(self.btn(frame, 'Thực thi…', lambda: self.start_manage(False), accent=True))
         for row, label, variable in (
             (form, 'Cắt hàng trống cuối tab', self.trim),
             (clear, 'Giữ ô bắt đầu bằng “khuyết”', self.keep_khuyet),
+            (attachments, 'Tô đỏ ô trống', self.highlight_blank_codes),
             (sort, 'Sắp xếp giảm dần', self.descending),
         ):
             check = ttk.Checkbutton(row, text=label, variable=variable)
@@ -684,12 +724,23 @@ class App(ProjectUI, tk.Tk):
             (template, ('Áp dụng form mẫu',)),
             (fill, ('Điền nội dung',)),
             (clear, ('Xóa nội dung cột',)),
+            (attachments, ('Chuẩn hóa mã kèm theo',)),
+            (folios, ('Kiểm tra và chuẩn hóa số tờ',)),
+            (duplicates, (DUPLICATE_CHECK,)),
+            (authors, (AUTHOR_CHECK,)),
+            (statistics, (TAB_STATISTICS,)),
             (sort, ('Sắp xếp tab',)),
         )
         self.mode.trace_add('write', self.show_manage_options)
         self.show_manage_options()
 
     def show_manage_options(self, *_):
+        if self.mode.get() in (DUPLICATE_CHECK, AUTHOR_CHECK, TAB_STATISTICS):
+            self.manage_actions.pack_forget()
+            self.tab_edit_actions.pack_forget()
+        else:
+            self.manage_actions.pack(side='bottom', fill='x', pady=(4, 0))
+            self.tab_edit_actions.pack(side='right')
         for frame, modes in self.manage_options:
             if self.mode.get() in modes:
                 frame.pack(fill='x', pady=(4, 0))
@@ -715,9 +766,11 @@ class App(ProjectUI, tk.Tk):
     def new_job(self):
         mode = {'Chuẩn hóa form': 'form', 'Áp dụng form mẫu': 'form', 'Điền nội dung': 'fill',
                 'Xóa nội dung cột': 'clear', 'Kiểm tra lỗi': 'scan', 'Bỏ cố định': 'unfreeze',
-                'Sắp xếp tab': 'sort'}[self.mode.get()]
+                'Sắp xếp tab': 'sort', 'Chuẩn hóa mã kèm theo': 'attachment_codes',
+                'Kiểm tra và chuẩn hóa số tờ': 'folios', DUPLICATE_CHECK: 'duplicates',
+                AUTHOR_CHECK: 'authors'}[self.mode.get()]
         scope=self.scope.get(); tabs=sorted(self.remote.values(),key=lambda p:p.get('index',0)); selected=set(self.remote_tree.selection())
-        ids=[p['sheetId'] for p in tabs if p['title']!=REPORT and (scope=='Tất cả tab' or scope=='Tab đã chọn' and str(p['sheetId']) in selected or scope=='Tab hồ sơ dạng số' and record_name(p['title']))]
+        ids=[p['sheetId'] for p in tabs_in_scope(tabs, scope, selected) if p['title'] != REPORT]
         if not ids: raise ValueError('Không có tab phù hợp.')
         options={'batch':100,'descending':self.descending.get(),'records_only':scope=='Tab hồ sơ dạng số','trim':self.trim.get()}
         if mode=='form':
@@ -734,10 +787,28 @@ class App(ProjectUI, tk.Tk):
             parse_cell(self.fill_cell.get())
             if not self.fill_text.get().strip(): raise ValueError('Nội dung không được trống.')
             options.update(cell=self.fill_cell.get().strip(),text=self.fill_text.get())
-        if mode == 'clear':
-            address = self.clear_cell.get().strip().upper()
+        if mode == 'duplicates':
+            columns = [var.get().strip().upper() for var in (self.duplicate_left, self.duplicate_right)]
+            if not all(re.fullmatch('[A-Z]{1,3}', col) for col in columns) or columns[0] == columns[1]:
+                raise ValueError('Nhập hai cột khác nhau từ A đến ZZZ, ví dụ B và D.')
+            row = self.duplicate_first_row.get().strip()
+            if not re.fullmatch('[1-9][0-9]{0,7}', row) or int(row) > 10000000:
+                raise ValueError('Hàng bắt đầu phải là số nguyên từ 1 đến 10000000.')
+            options.update(columns=columns, first_row=int(row))
+        if mode in ('clear', 'attachment_codes', 'folios', 'authors'):
+            field = {'clear': self.clear_cell, 'attachment_codes': self.attachment_cell,
+                     'folios': self.folio_cell, 'authors': self.author_cell}[mode]
+            address = field.get().strip().upper()
             parse_cell(address)
-            options.update(cell=address.replace('$', ''), keep_khuyet=self.keep_khuyet.get())
+            options['cell'] = address.replace('$', '')
+            if mode == 'clear':
+                options['keep_khuyet'] = self.keep_khuyet.get()
+            elif mode == 'attachment_codes':
+                options['highlight_blanks'] = self.highlight_blank_codes.get()
+            elif mode == 'authors':
+                options['phrase'] = self.author_phrase.get().strip()
+                if not options['phrase']:
+                    raise ValueError('Nhập tên xã hoặc cụm từ cần tìm.')
         if not ids: raise ValueError('Không có tab đích.')
         return dict(sid=self.sid,account=self.account,mode=mode,options=options,ids=ids,index=0,pending=[],results={})
 
@@ -746,6 +817,13 @@ class App(ProjectUI, tk.Tk):
         options = job['options']
         if job['mode'] == 'fill':
             return f'\nGHI ĐÈ cả giá trị và công thức từ {options["cell"]} trở xuống.'
+        if job['mode'] == 'folios':
+            return f'\nChuẩn hóa số tờ và tô nền đỏ các ô lỗi từ {options["cell"]} đến hàng cuối có dữ liệu.'
+        if job['mode'] == 'attachment_codes':
+            note = f'\nChuẩn hóa mã kèm theo từ {options["cell"]} trở xuống.'
+            if options.get('highlight_blanks'):
+                note += '\nTô đỏ ô trống trong cột này đến hàng cuối có dữ liệu của tab.'
+            return note
         if job['mode'] == 'clear':
             note = f'\nXÓA giá trị và công thức từ {options["cell"]} trở xuống.'
             if options.get('keep_khuyet'):
@@ -766,6 +844,10 @@ class App(ProjectUI, tk.Tk):
         return '\n' + '\n'.join(lines)
 
     def start_manage(self,preview):
+        if self.mode.get() == TAB_STATISTICS:
+            return self.show_tab_statistics()
+        if self.mode.get() in (DUPLICATE_CHECK, AUTHOR_CHECK):
+            return self.run_content_check(highlight=not preview)
         if self.busy or not self.editable or not self.sid: return
         try:
             job=self.new_job(); path=self.job_path()
@@ -816,19 +898,123 @@ class App(ProjectUI, tk.Tk):
             self.add_log('Đã xuất báo cáo: '+dest)
         except Exception as e: messagebox.showerror('Báo cáo',str(e))
 
-    def run_manage(self,job,preview):
+    def run_content_check(self, *, highlight):
+        if self.busy or not self.sid or (highlight and not self.editable):
+            return
+        title = self.mode.get()
+        authors = title == AUTHOR_CHECK
+        dest = None
+        try:
+            job = self.new_job()
+            options = job['options']
+            if highlight:
+                if authors:
+                    note = (f'Từ {options["cell"]}, tô đỏ các ô thiếu cụm từ “{options["phrase"]}” '
+                            f'trong {len(job["ids"])} tab và xuất báo cáo Excel?')
+                else:
+                    left, right = options['columns']
+                    note = (f'Đối chiếu cột {left} và {right} từ hàng {options["first_row"]} trong '
+                            f'{len(job["ids"])} tab. Tô nền đỏ toàn bộ các dòng trùng, kể cả dòng đầu mỗi nhóm?')
+                if not messagebox.askyesno(title, note, parent=self):
+                    return
+            if authors or not highlight:
+                dest = filedialog.asksaveasfilename(parent=self, title=title,
+                                                    defaultextension='.xlsx', filetypes=[('Excel', '*.xlsx')],
+                                                    initialfile='tac_gia_khac_xa.xlsx' if authors else 'bao_cao_trung_thua.xlsx')
+                if not dest:
+                    return
+        except Exception as exc:
+            messagebox.showerror(title, str(exc), parent=self)
+            return
+
+        service = self.service
+        def work():
+            if highlight:
+                _, _, editable, reason = service.access(job['sid'])
+                if not editable:
+                    raise PermissionError(reason)
+            runner = SheetRunner(service, job['sid'], self.stop, self.log,
+                                 lambda n, total, msg: self.events.put(('progress', (n, total, msg))))
+            rows_by_tab = {}
+            column = None
+            try:
+                if authors:
+                    issues, skipped = runner.find_author_issues(job['ids'], options['cell'], options['phrase'])
+                    write_cell_issue_report(dest, job['sid'], 'Tác giả khác xã', issues, skipped)
+                    if highlight:
+                        _, column = parse_cell(options['cell'])
+                        for gid, _, address, _, _ in issues:
+                            row, _ = parse_cell(address)
+                            rows_by_tab.setdefault(gid, []).append(row + 1)
+                    total, unit = len(issues), 'ô'
+                    msg = f'{total} ô thiếu cụm từ “{options["phrase"]}”.'
+                else:
+                    groups, skipped = runner.find_duplicates(job['ids'], options['columns'], options['first_row'])
+                    if highlight:
+                        for group in groups:
+                            for gid, _, row, _, _ in group:
+                                rows_by_tab.setdefault(gid, []).append(row)
+                    else:
+                        write_duplicate_report(dest, job['sid'], options['columns'], groups, skipped)
+                    total, unit = sum(map(len, groups)), 'dòng'
+                    msg = f'{len(groups)} nhóm trùng, {total} dòng.'
+            except Stopped:
+                return 'Đã dừng kiểm tra.'
+            if dest:
+                msg += f' Đã lưu báo cáo tại {dest}.'
+            if highlight:
+                written = runner.highlight_rows(rows_by_tab, column)
+                if written < total:
+                    msg += f' Đã dừng sau khi tô đỏ {written}/{total} {unit}.'
+                else:
+                    msg += f' Đã tô đỏ {written} {unit}.'
+            if skipped:
+                msg += f'\nCó {len(skipped)} tab chưa kiểm tra.'
+                for name, reason in skipped:
+                    self.log(f'Bỏ qua {name}: {reason}')
+            return msg
+
+        def done(msg):
+            self.add_log(msg)
+            self.progress_text.set(msg)
+            messagebox.showinfo(title, msg, parent=self)
+        self.launch(work, done, 'Đang kiểm tra…', upload=True)
+
+    def export_folio_errors(self):
+        if self.busy or not self.sid:
+            return
+        try:
+            job = self.new_job()
+            dest = filedialog.asksaveasfilename(parent=self, title='Xuất lỗi số tờ',
+                                                defaultextension='.xlsx', filetypes=[('Excel', '*.xlsx')],
+                                                initialfile='loi_so_to.xlsx')
+            if dest:
+                self.run_manage(job, preview=True, report_path=dest)
+        except Exception as exc:
+            messagebox.showerror('Xuất lỗi số tờ', str(exc), parent=self)
+
+    def run_manage(self,job,preview,report_path=None):
         sid=self.sid; service=self.service; path=self.job_path()
-        self.notebook.select(self.logs_tab); self.editable=False
+        self.notebook.select(self.logs_tab)
+        if not preview:
+            self.editable = False
         def work():
             access=service.access(sid)
-            if not access[2]: raise PermissionError(access[3])
+            if not preview and not access[2]: raise PermissionError(access[3])
             runner=SheetRunner(service,sid,self.stop,self.log,lambda n,total,msg:self.events.put(('progress',(n,total,msg))))
             result=runner.run(job,path,preview)
+            if report_path and result['index'] == len(result['ids']):
+                write_folio_report(report_path, result)
+            if preview:
+                return result, access
             return result,service.access(sid)
         def done(value):
             result,access=value; self.apply_access(sid,access); self.reclassify(True)
             counts=Counter(r['status'] for r in result['results'].values())
             msg=('Xem trước — không ghi API' if preview else 'Kết quả')+f': {result["index"]}/{len(result["ids"])} tab | '+', '.join(f'{k}: {v}' for k,v in counts.items())
+            if report_path:
+                msg += ('\nĐã xuất báo cáo ' + str(report_path) if result['index'] == len(result['ids'])
+                        else '\nĐã dừng trước khi xuất báo cáo.')
             self.add_log(msg); self.progress_text.set(msg); messagebox.showinfo('Kết quả',msg+'\nXem nhật ký để biết chi tiết.')
         self.launch(work,done,'Đang xử lý tab…',upload=True)
 
@@ -871,18 +1057,20 @@ class App(ProjectUI, tk.Tk):
         frame.grid(row=row, column=0, sticky='nsew')
         frame.columnconfigure(0, weight=1)
         frame.rowconfigure(0, weight=1)
-        tree = ttk.Treeview(frame, columns=[name for name, _, _ in columns], show='headings',
+        tree_column = columns[0][0] == '#0'
+        tree = ttk.Treeview(frame, columns=[name for name, _, _ in columns if name != '#0'],
+                            show='tree headings' if tree_column else 'headings',
                             selectmode=selectmode, height=4)
         measurements = []
         for name, label, width in columns:
-            fixed = name in ('n', 'gid', 'status', 'state', 'rows')
+            fixed = name in ('#0', 'n', 'gid', 'status', 'state', 'rows')
             anchor = 'center' if name in ('n', 'gid', 'state', 'rows') else 'w'
             minimum = width if fixed else 75
             tree.heading(name, text=label, anchor=anchor)
             tree.column(name, width=width, minwidth=minimum, stretch=not fixed, anchor=anchor)
             measurements.append((name, width, minimum))
         self.table_columns[tree] = measurements
-        self.table_rows[tree] = TableRows(tree)
+        self.table_rows[tree] = TableRows(tree, tree_column)
         vertical = ttk.Scrollbar(frame, orient='vertical', command=tree.yview)
         horizontal = ttk.Scrollbar(frame, orient='horizontal', command=tree.xview)
         tree.configure(yscrollcommand=vertical.set, xscrollcommand=horizontal.set)
@@ -1294,6 +1482,15 @@ class App(ProjectUI, tk.Tk):
         else:
             self.summary.set('')
         self.update_buttons()
+    def tab_swatch(self, color):
+        if color not in self.tab_swatches:
+            swatch = tk.PhotoImage(master=self, width=14, height=14)
+            swatch.put('#79888A', to=(0, 0, 14, 14))
+            swatch.put(color, to=(1, 1, 13, 13))
+            self.tab_swatches[color] = swatch
+            self.remote_tree.tag_configure(color, image=swatch)
+        return self.tab_swatches[color]
+
     def render_remote(self):
         tabs = sorted(self.remote.values(), key=lambda tab: tab.get('index', 0))
         counts = self.project.data['counts'] if self.project and self.project.root.name == self.sid else {}
@@ -1305,8 +1502,12 @@ class App(ProjectUI, tk.Tk):
             size = f'{grid.get("rowCount", "?")} × {grid.get("columnCount", "?")}'
             self.remote_index[gid] = tab['title'].casefold()
             hidden = tab.get('hidden', False)
-            values = (n, tab['title'], 'Ẩn' if hidden else 'Có', counts.get(gid, '—'), gid, size)
+            color = tab_color(tab)
+            values = (tab_color_label(color), n, tab['title'], 'Ẩn' if hidden else 'Có', counts.get(gid, '—'), gid, size)
             tags = ('hidden',) if hidden else ('alternate',) if n % 2 == 0 else ()
+            if color and color.startswith('#'):
+                self.tab_swatch(color)
+                tags += (color,)
             rows[gid] = (values, tags)
         self.table_rows[self.remote_tree].replace(rows)
         self.filter_remote()
@@ -1333,6 +1534,60 @@ class App(ProjectUI, tk.Tk):
             self.clipboard_clear()
             self.clipboard_append(f'{", ".join(titles)}\nTổng: {len(titles)} file')
         return 'break'
+
+    def show_tab_statistics(self):
+        if self.busy or not self.service or not self.sid:
+            return
+        sid, service = self.sid, self.service
+        scope = self.scope.get()
+        selected = set(self.remote_tree.selection())
+
+        def done(access):
+            if self.sid != sid:
+                return
+            if self.apply_access(sid, access):
+                self.reclassify(True)
+            self.open_tab_statistics(access[0], scope, tabs_in_scope(self.remote.values(), scope, selected))
+
+        self.launch(lambda: service.access(sid), done, 'Đang đọc màu và tên tab…')
+
+    def open_tab_statistics(self, name, scope, tabs):
+        colors, last, missing = tab_statistics(tabs)
+        dialog = tk.Toplevel(self)
+        dialog.title(f'{TAB_STATISTICS} — {name}')
+        dialog.transient(self)
+        dialog.geometry('570x390')
+        dialog.bind('<Escape>', lambda _: dialog.destroy())
+        panel = ttk.Frame(dialog, padding=12)
+        panel.pack(fill='both', expand=True)
+        ttk.Label(panel, text=f'{scope} · {len(tabs)} sheet', font=self.bold_font).pack(anchor='w', pady=(0, 8))
+        ttk.Button(panel, text='Đóng', command=dialog.destroy).pack(side='bottom', anchor='e', pady=(8, 0))
+        body = tk.Text(panel, wrap='word', font=self.text_font, width=1, height=1, padx=8, pady=6)
+        scroll = ttk.Scrollbar(panel, orient='vertical', command=body.yview)
+        body.configure(yscrollcommand=scroll.set)
+        scroll.pack(side='right', fill='y')
+        body.pack(fill='both', expand=True)
+        body.tag_configure('heading', font=self.bold_font)
+        body.insert('end', 'Thống kê theo màu tab\n', 'heading')
+        for color in sorted(c for c in colors if c is not None):
+            label = tab_color_label(color)
+            if color.startswith('#'):
+                body.image_create('end', image=self.tab_swatch(color), padx=3)
+                if label != color:
+                    label += f' ({color})'
+            body.insert('end', f' {colors[color]} sheet màu {label}\n')
+        body.insert('end', f'{colors[None]} sheet không màu\n\n')
+        body.insert('end', 'Số hồ sơ còn thiếu\n', 'heading')
+        if not last:
+            body.insert('end', 'Không có tên tab dạng a hoặc a-b với số hồ sơ từ 1 trở lên.')
+        elif not missing:
+            body.insert('end', f'Đủ số hồ sơ từ 1 đến {last}.')
+        else:
+            count = sum(end - start + 1 for start, end in missing)
+            body.insert('end', f'Thiếu {count} số hồ sơ trong dãy từ 1 đến {last}\n')
+            body.insert('end', ', '.join(str(a) if a == b else f'{a}–{b}' for a, b in missing))
+        body.configure(state='disabled')
+        dialog.grab_set()
 
     def show_sheet_names(self):
         if self.busy or not self.service:

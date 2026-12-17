@@ -9,7 +9,7 @@ from core import spreadsheet_id
 from platform_support import open_directory
 from sheet_ops import record_name, parse_cell, props
 from project_tools import (ProjectState, save_json, load_json, clean_name,
-    plan_renames, count_rows, sequence_request, range_tabs, read_rows)
+    plan_renames, count_rows, sequence_request, range_tabs, read_rows, tabs_in_scope)
 
 
 AUTO_SYNC_MS = 60000
@@ -434,9 +434,7 @@ class ProjectUI:
 
     def scoped_tabs(self):
         if not self.sid or not self.service: raise ValueError('Đồng bộ dự án trước.')
-        scope=self.scope.get(); selected=set(self.remote_tree.selection()); tabs=list(self.remote.values())
-        if scope=='Tab đã chọn': tabs=[p for p in tabs if str(p['sheetId']) in selected]
-        elif scope=='Tab hồ sơ dạng số': tabs=[p for p in tabs if record_name(p['title'])]
+        tabs = tabs_in_scope(self.remote.values(), self.scope.get(), set(self.remote_tree.selection()))
         tabs=[p for p in tabs if p.get('sheetType','GRID')=='GRID']
         if not tabs: raise ValueError('Không có sheet phù hợp phạm vi.')
         return tabs

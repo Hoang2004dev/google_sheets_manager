@@ -55,10 +55,20 @@ class GoogleService:
         return self.drive.about().get(fields='user(displayName,emailAddress)').execute(num_retries=3).get('user', {})
 
     def metadata(self, sid):
-        obj = self.sheets.spreadsheets().get(spreadsheetId=sid, fields='spreadsheetId,properties(title),sheets(properties(sheetId,title,index,hidden,sheetType,gridProperties))').execute(num_retries=3)
+        obj = self.sheets.spreadsheets().get(
+            spreadsheetId=sid,
+            fields=('spreadsheetId,properties(title,spreadsheetTheme(themeColors(colorType,color(rgbColor)))),'
+                    'sheets(properties(sheetId,title,index,hidden,sheetType,gridProperties,tabColorStyle,tabColor))'),
+        ).execute(num_retries=3)
+        theme = {pair['colorType']: pair['color']['rgbColor']
+                 for pair in obj['properties'].get('spreadsheetTheme', {}).get('themeColors', [])
+                 if 'rgbColor' in pair.get('color', {})}
         tabs = {}
         for sheet in obj.get('sheets', []):
             properties = sheet['properties']
+            theme_color = properties.get('tabColorStyle', {}).get('themeColor')
+            if theme_color in theme:
+                properties['tabColor'] = theme[theme_color]
             normalized = key(properties['title'])
             if normalized in tabs:
                 normalized += '\x00' + str(properties['sheetId'])

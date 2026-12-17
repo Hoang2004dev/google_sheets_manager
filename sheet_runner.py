@@ -1,11 +1,15 @@
 from __future__ import annotations
 import json
 import time
+import unicodedata
+from itertools import zip_longest
 from pathlib import Path
 from datetime import datetime
 from platform_support import private_write
-from sheet_ops import (Plan, REPORT, header_match, parse_cell, plan_clear_column, plan_fill, plan_form,
-                       plan_scan, row_has, sort_requests, unfreeze)
+from folio_tools import plan_folios
+from sheet_ops import (Plan, RED, REPORT, cell_in_grid, column_cells, column_index, consecutive_rows,
+                       fmt, header_match, parse_cell, plan_attachment_codes, plan_clear_column, plan_fill,
+                       plan_form, plan_scan, row_has, sort_requests, unfreeze)
 
 
 def status(exc): return getattr(getattr(exc,'resp',None),'status',None)
@@ -62,20 +66,126 @@ class SheetRunner:
         if len(data)!=len(tabs): raise RuntimeError('API trả sai số vùng; dừng để tránh nhầm sheet')
         return {p['sheetId']:v.get('values',[]) for p,v in zip(tabs,data)}
 
-    def column_data(self, tabs, address, keep_khuyet):
+    def paired_columns(self, tabs, indexes, first_row):
+        expected = [(p['sheetId'], col) for p in tabs for col in indexes]
+        if not expected:
+            return {}
+        filters = [{'gridRange': {'sheetId': gid, 'startRowIndex': first_row - 1,
+                                  'startColumnIndex': col, 'endColumnIndex': col + 1}} for gid, col in expected]
+        result = self.read(self.api.values().batchGetByDataFilter(
+            spreadsheetId=self.sid, body={'dataFilters': filters, 'majorDimension': 'COLUMNS',
+                                          'valueRenderOption': 'FORMATTED_VALUE'},
+            fields='valueRanges(dataFilters(gridRange),valueRange(values))'))
+        data = {}
+        for match in result.get('valueRanges', []):
+            values = match.get('valueRange', {}).get('values') or [[]]
+            for target in match['dataFilters']:
+                grid = target['gridRange']
+                data[grid.get('sheetId', 0), grid.get('startColumnIndex', 0)] = values[0]
+        if data.keys() != set(expected):
+            raise RuntimeError('API trả thiếu hoặc sai cột cần đối chiếu.')
+        return data
+
+    def report_tabs(self, ids, first_row, column, skipped):
+        meta = self.meta()
+        for offset in range(0, len(ids), 10):
+            self.check()
+            chunk = ids[offset:offset + 10]
+            tabs = []
+            for gid in chunk:
+                tab = meta.get(gid)
+                if not tab or tab.get('sheetType', 'GRID') != 'GRID' or tab['title'] == REPORT:
+                    skipped.append((tab['title'] if tab else str(gid), 'Tab đã mất, là báo cáo hoặc không phải lưới.'))
+                elif not cell_in_grid(tab, first_row - 1, column):
+                    skipped.append((tab['title'], 'Cột hoặc hàng bắt đầu nằm ngoài tab.'))
+                else:
+                    tabs.append(tab)
+            yield tabs
+            done = offset + len(chunk)
+            self.progress(done, len(ids), f'{done}/{len(ids)} tab')
+        self.check()
+
+    def find_duplicates(self, ids, columns, first_row):
+        indexes = [column_index(col) for col in columns]
+        groups = {}
+        skipped = []
+        for tabs in self.report_tabs(ids, first_row, max(indexes), skipped):
+            data = self.paired_columns(tabs, indexes, first_row)
+            for tab in tabs:
+                self.check()
+                gid = tab['sheetId']
+                left, right = (data[gid, col] for col in indexes)
+                for row, pair in enumerate(zip_longest(left, right, fillvalue=''), start=first_row):
+                    first, second = map(str, pair)
+                    if first.strip() or second.strip():
+                        match = tuple(unicodedata.normalize('NFC', text).casefold() for text in (first, second))
+                        groups.setdefault(match, []).append((gid, tab['title'], row, first, second))
+        return [group for group in groups.values() if len(group) > 1], skipped
+
+    def find_author_issues(self, ids, address, phrase):
+        first, column = parse_cell(address)
+        letters = address.strip().upper().replace('$', '').rstrip('0123456789')
+        phrase = phrase.strip()
+        if not phrase:
+            raise ValueError('Nhập tên xã hoặc cụm từ cần tìm.')
+        expected = unicodedata.normalize('NFC', phrase).casefold()
+        issues = []
+        skipped = []
+        for tabs in self.report_tabs(ids, first + 1, column, skipped):
+            raw = self.values(tabs, 'FORMULA')
+            grids = self.column_data(tabs, address, 'formattedValue')
+            for tab in tabs:
+                self.check()
+                gid = tab['sheetId']
+                rows = raw[gid]
+                end = next((r + 1 for r in reversed(range(first, len(rows))) if row_has(rows[r])), first)
+                shown = dict(column_cells(grids[gid], first, column))
+                for row in range(first, end):
+                    value = shown.get(row, {}).get('formattedValue', '')
+                    if expected not in unicodedata.normalize('NFC', value).casefold():
+                        reason = f'Thiếu cụm từ “{phrase}”.' if value.strip() else 'Ô tác giả trống.'
+                        issues.append((gid, tab['title'], f'{letters}{row + 1}', value, reason))
+        return issues, skipped
+
+    def highlight_rows(self, rows_by_tab, column=None):
+        ranges = []
+        for gid, rows in rows_by_tab.items():
+            for block in consecutive_rows(sorted(rows)):
+                area = {'sheetId': gid, 'startRowIndex': block[0] - 1, 'endRowIndex': block[-1]}
+                if column is not None:
+                    area.update(startColumnIndex=column, endColumnIndex=column + 1)
+                ranges.append(area)
+
+        written = 0
+        total = sum(len(rows) for rows in rows_by_tab.values())
+        unit = 'dòng' if column is None else 'ô'
+        for offset in range(0, len(ranges), 1200):
+            batch = ranges[offset:offset + 1200]
+            requests = [fmt(area, {'backgroundColorStyle': {'rgbColor': RED}}, ['backgroundColorStyle'])
+                        for area in batch]
+            try:
+                self.write(requests)
+            except Stopped:
+                break
+            except Exception as exc:
+                raise RuntimeError(f'Đã xác nhận tô đỏ {written}/{total} {unit}. Lỗi khi ghi lô tiếp theo: {exc}') from exc
+            written += sum(area['endRowIndex'] - area['startRowIndex'] for area in batch)
+            self.progress(written, total, f'Đã tô đỏ {written}/{total} {unit}')
+        return written
+
+    def column_data(self, tabs, address, fields):
         if not tabs:
             return {}
         address = address.strip().upper().replace('$', '')
         column = address.rstrip('0123456789')
         ranges = [f'{self.quote(p)}!{address}:{column}' for p in tabs]
-        fields = 'userEnteredValue,effectiveValue' if keep_khuyet else 'userEnteredValue'
         response = self.read(self.api.get(
             spreadsheetId=self.sid, ranges=ranges,
             fields=f'sheets(properties(sheetId),data(startRow,startColumn,rowData(values({fields}))))',
         ))
         grids = {s['properties']['sheetId']: (s.get('data') or [{}])[0] for s in response.get('sheets', [])}
         if grids.keys() != {p['sheetId'] for p in tabs}:
-            raise RuntimeError('API trả sai danh sách tab khi đọc cột cần xóa')
+            raise RuntimeError('API trả sai danh sách tab khi đọc dữ liệu cột')
         return grids
 
     def form_text_styles(self, tabs, raw):
@@ -124,13 +234,15 @@ class SheetRunner:
             private_write(path, json.dumps(job,ensure_ascii=False,indent=2))
         def result(p, state=None):
             job['results'][str(p.id)]={'name':p.name,'status':state or p.status,'detail':p.detail}
+            if p.issues:
+                job['results'][str(p.id)]['issues'] = p.issues
             self.log(f'{state or p.status} | {p.name} | {p.detail}')
         if job.get('pending'): raise RuntimeError('Lượt trước chưa xác nhận ghi. Kiểm tra Google Sheets trước khi tạo lượt mới; không tự chạy lại.')
         if not preview: save()
         mode=job['mode']; opt=job['options']; ids=job['ids']; total=len(ids)
         try:
             meta=self.meta()
-            clear_start = parse_cell(opt['cell']) if mode == 'clear' else None
+            column_start = parse_cell(opt['cell']) if mode in ('clear', 'attachment_codes', 'folios') else None
             template=self.template(meta[opt['template']]) if mode=='form' and opt.get('template') is not None else None
             if mode=='sort':
                 req,names=sort_requests(list(meta.values()),opt.get('descending',False),opt.get('records_only',True),ids)
@@ -173,11 +285,20 @@ class SheetRunner:
                 raw=self.values(tabs,'FORMULA') if mode in ('form','fill','scan') else {}
                 shown=self.values(tabs,'FORMATTED_VALUE') if mode in ('form','scan') else {}
                 form_styles = self.form_text_styles(tabs, raw) if mode == 'form' and template is None else {}
-                if clear_start is not None:
-                    row, column = clear_start
-                    targets = [p for p in tabs if row < p['gridProperties']['rowCount']
-                               and column < p['gridProperties']['columnCount']]
-                    clear_data = self.column_data(targets, opt['cell'], opt.get('keep_khuyet', False))
+                if column_start is not None:
+                    targets = [p for p in tabs if cell_in_grid(p, *column_start)]
+                    fields = 'userEnteredValue'
+                    if mode == 'folios':
+                        raw = self.values(targets, 'FORMULA')
+                        fields += ',effectiveValue,formattedValue,effectiveFormat(numberFormat(type))'
+                    elif mode == 'attachment_codes':
+                        fields += ',formattedValue,effectiveFormat(numberFormat(type))'
+                        if opt.get('highlight_blanks'):
+                            raw = self.values(targets, 'FORMULA')
+                            fields += ',effectiveValue'
+                    elif opt.get('keep_khuyet'):
+                        fields += ',effectiveValue'
+                    column_grids = self.column_data(targets, opt['cell'], fields)
                 plans=[]; count=0; size=0
                 for i in chunk:
                     p=meta.get(i); name=p['title'] if p else str(i)
@@ -186,13 +307,20 @@ class SheetRunner:
                         elif mode=='form':
                             plan = plan_form(p, raw[i], shown[i], opt, template, text_styles=form_styles.get(i))
                         elif mode=='fill': plan=plan_fill(p,raw[i],opt)
-                        elif mode=='clear': plan=plan_clear_column(p,clear_data.get(i, {}),opt)
+                        elif mode=='clear': plan=plan_clear_column(p,column_grids.get(i, {}),opt)
+                        elif mode=='attachment_codes':
+                            plan = plan_attachment_codes(p, column_grids.get(i, {}), opt, raw.get(i, []))
+                        elif mode=='folios':
+                            plan = plan_folios(p, column_grids.get(i, {}), opt, raw.get(i, []))
                         elif mode=='scan': plan=plan_scan(p,raw[i],shown[i])
                         elif mode=='unfreeze': plan=Plan(i,name,'Bỏ cố định hàng/cột',[unfreeze(i)])
                         else: raise ValueError('Chế độ không hợp lệ')
                     except Exception as e: plan=Plan(i,name,str(e),[],'LỖI')
                     n=len(plan.requests); b=len(json.dumps(plan.requests,ensure_ascii=False).encode('utf-8'))
-                    if n>1200 or b>1800000: plan=Plan(i,name,'Lô một tab quá lớn; không chia thao tác cấu trúc giữa các request',[],'LỖI'); n=b=0
+                    if (n>1200 or b>1800000) and not (preview and mode=='folios'):
+                        plan = Plan(i, name, 'Lô một tab quá lớn; không chia thao tác cấu trúc giữa các request',
+                                    [], 'LỖI', plan.issues)
+                        n=b=0
                     if plans and (count+n>1200 or size+b>1800000): commit(plans); plans=[]; count=size=0
                     plans.append(plan); count+=n; size+=b
                 if plans: commit(plans)
