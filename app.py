@@ -10,7 +10,8 @@ from collections import Counter
 from datetime import datetime
 from pathlib import Path
 from tkinter import ttk, filedialog, messagebox, simpledialog, font as tkfont
-from sheet_ops import WIDTHS, record_name, parse_cell, REPORT
+from sheet_ops import (DEFAULT_FORM_DELETE_FROM, DEFAULT_FORM_HIDE_FROM, WIDTHS, REPORT,
+                       form_columns, parse_cell, record_name)
 from sheet_runner import SheetRunner
 from core import scan, classify, spreadsheet_id
 from google_service import login
@@ -126,6 +127,8 @@ class App(ProjectUI, tk.Tk):
         self.auth_status = tk.StringVar(value='Chưa đăng nhập')
         self.access_status = tk.StringVar(value='Chưa kiểm tra quyền' if self.link.get() else 'Chưa nhập link Google Sheets')
         self.summary = tk.StringVar(value='Chưa quét thư mục'); self.progress_text = tk.StringVar(value='Sẵn sàng')
+        self.form_delete_from = tk.StringVar(value=cfg.get('form_delete_from', DEFAULT_FORM_DELETE_FROM))
+        self.form_hide_from = tk.StringVar(value=cfg.get('form_hide_from', DEFAULT_FORM_HIDE_FROM))
         self.logged_out = cfg.get('logged_out', False)
         self.init_projects(DATA, cfg)
         self.make_ui()
@@ -593,6 +596,7 @@ class App(ProjectUI, tk.Tk):
         self.remote_tree.bind('<Double-1>', self.open_remote_tab)
         self.remote_tree.bind('<Control-a>', lambda _: (self.remote_tree.selection_set(
             self.remote_tree.get_children()), 'break')[1])
+        self.remote_tree.bind('<Control-c>', self.copy_selected_sheet_names)
         self.empty_remote = ttk.Label(self.remote_tree, style='Muted.TLabel', justify='center', padding=6)
         self.remote_tree.bind('<Configure>', lambda e: self.empty_remote.configure(
             wraplength=max(1, e.width - 32)), add='+')
@@ -623,17 +627,18 @@ class App(ProjectUI, tk.Tk):
         self.mode = tk.StringVar(value='Chuẩn hóa form')
         self.widths = tk.StringVar(value=','.join(map(str, WIDTHS)))
         self.trim = tk.BooleanVar(value=False)
-        self.delete_cols = tk.BooleanVar(value=False)
         self.template_name = tk.StringVar()
         self.fill_cell = tk.StringVar(value='E5')
         self.fill_text = tk.StringVar()
+        self.clear_cell = tk.StringVar(value='G5')
+        self.keep_khuyet = tk.BooleanVar(value=False)
         self.descending = tk.BooleanVar(value=False)
 
         bar = ttk.Frame(parent)
         bar.pack(fill='x')
         for row, label, variable, values in (
             (bar, 'Thao tác', self.mode, ('Chuẩn hóa form', 'Áp dụng form mẫu', 'Điền nội dung',
-                                         'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
+                                         'Xóa nội dung cột', 'Kiểm tra lỗi', 'Bỏ cố định', 'Sắp xếp tab')),
             (scope_bar, 'Phạm vi', self.scope, ('Tab hồ sơ dạng số', 'Tab đã chọn', 'Tất cả tab')),
         ):
             label_style = 'Sheets.PaneMeta.TLabel' if row is scope_bar else 'TLabel'
@@ -646,21 +651,28 @@ class App(ProjectUI, tk.Tk):
         self.manage_controls.append(self.btn(bar, 'Xóa tab…', self.delete_remote_sheets, side='right'))
 
         form = ttk.Frame(parent)
+        columns = ttk.Frame(parent)
         template = ttk.Frame(parent)
         fill = ttk.Frame(parent)
+        clear = ttk.Frame(parent)
         sort = ttk.Frame(parent)
         for row, label, variable, width in (
             (form, 'Rộng A:G (px)', self.widths, 26),
+            (columns, 'Xóa từ cột', self.form_delete_from, 5),
+            (columns, 'Ẩn từ cột', self.form_hide_from, 5),
             (template, 'Tên tab mẫu', self.template_name, 23),
             (fill, 'Ô bắt đầu', self.fill_cell, 8),
             (fill, 'Nội dung điền', self.fill_text, 28),
+            (clear, 'Ô bắt đầu', self.clear_cell, 8),
         ):
             ttk.Label(row, text=label).pack(side='left')
             entry = ttk.Entry(row, textvariable=variable, width=width, font=self.text_font)
             entry.pack(side='left', padx=(6, 12), fill='x', expand=variable is self.fill_text)
             self.controls.append(entry)
+        ttk.Label(columns, text='Để trống để bỏ qua', style='Muted.TLabel').pack(side='left')
         for row, label, variable in (
-            (form, 'Xóa cột từ H', self.delete_cols), (form, 'Cắt hàng trống cuối tab', self.trim),
+            (form, 'Cắt hàng trống cuối tab', self.trim),
+            (clear, 'Giữ ô bắt đầu bằng “khuyết”', self.keep_khuyet),
             (sort, 'Sắp xếp giảm dần', self.descending),
         ):
             check = ttk.Checkbutton(row, text=label, variable=variable)
@@ -668,8 +680,10 @@ class App(ProjectUI, tk.Tk):
             self.controls.append(check)
         self.manage_options = (
             (form, ('Chuẩn hóa form', 'Áp dụng form mẫu')),
+            (columns, ('Chuẩn hóa form', 'Áp dụng form mẫu')),
             (template, ('Áp dụng form mẫu',)),
             (fill, ('Điền nội dung',)),
+            (clear, ('Xóa nội dung cột',)),
             (sort, ('Sắp xếp tab',)),
         )
         self.mode.trace_add('write', self.show_manage_options)
@@ -699,15 +713,19 @@ class App(ProjectUI, tk.Tk):
         return DATA / ('job_'+hashlib.sha256((self.account+'|'+self.sid).encode()).hexdigest()[:24]+'.json')
 
     def new_job(self):
-        mode={'Chuẩn hóa form':'form','Áp dụng form mẫu':'form','Điền nội dung':'fill','Kiểm tra lỗi':'scan','Bỏ cố định':'unfreeze','Sắp xếp tab':'sort'}[self.mode.get()]
+        mode = {'Chuẩn hóa form': 'form', 'Áp dụng form mẫu': 'form', 'Điền nội dung': 'fill',
+                'Xóa nội dung cột': 'clear', 'Kiểm tra lỗi': 'scan', 'Bỏ cố định': 'unfreeze',
+                'Sắp xếp tab': 'sort'}[self.mode.get()]
         scope=self.scope.get(); tabs=sorted(self.remote.values(),key=lambda p:p.get('index',0)); selected=set(self.remote_tree.selection())
         ids=[p['sheetId'] for p in tabs if p['title']!=REPORT and (scope=='Tất cả tab' or scope=='Tab đã chọn' and str(p['sheetId']) in selected or scope=='Tab hồ sơ dạng số' and record_name(p['title']))]
         if not ids: raise ValueError('Không có tab phù hợp.')
-        options={'batch':100,'descending':self.descending.get(),'records_only':scope=='Tab hồ sơ dạng số','trim':self.trim.get(),'delete_cols':self.delete_cols.get()}
+        options={'batch':100,'descending':self.descending.get(),'records_only':scope=='Tab hồ sơ dạng số','trim':self.trim.get()}
         if mode=='form':
             w=[int(x.strip()) for x in self.widths.get().split(',')]
             if len(w)!=7 or any(not 20<=x<=2000 for x in w): raise ValueError('Nhập 7 độ rộng từ 20 đến 2000 px.')
             options['widths']=w
+            columns = {'delete_from': self.form_delete_from.get(), 'hide_from': self.form_hide_from.get()}
+            options['delete_from'], options['hide_from'] = form_columns(columns)
             if self.mode.get()=='Áp dụng form mẫu':
                 template=next((p for p in tabs if p['title']==self.template_name.get().strip()),None)
                 if not template: raise ValueError('Không tìm thấy tab mẫu.')
@@ -716,8 +734,36 @@ class App(ProjectUI, tk.Tk):
             parse_cell(self.fill_cell.get())
             if not self.fill_text.get().strip(): raise ValueError('Nội dung không được trống.')
             options.update(cell=self.fill_cell.get().strip(),text=self.fill_text.get())
+        if mode == 'clear':
+            address = self.clear_cell.get().strip().upper()
+            parse_cell(address)
+            options.update(cell=address.replace('$', ''), keep_khuyet=self.keep_khuyet.get())
         if not ids: raise ValueError('Không có tab đích.')
         return dict(sid=self.sid,account=self.account,mode=mode,options=options,ids=ids,index=0,pending=[],results={})
+
+    @staticmethod
+    def manage_confirmation(job):
+        options = job['options']
+        if job['mode'] == 'fill':
+            return f'\nGHI ĐÈ cả giá trị và công thức từ {options["cell"]} trở xuống.'
+        if job['mode'] == 'clear':
+            note = f'\nXÓA giá trị và công thức từ {options["cell"]} trở xuống.'
+            if options.get('keep_khuyet'):
+                note += '\nGiữ các ô bắt đầu bằng “khuyết”.'
+            return note
+        if job['mode'] != 'form':
+            return ''
+        delete_from, hide_from = form_columns(options)
+        lines = ['Ghi lại 3 dòng tiêu đề, STT, khoảng số tờ và định dạng.']
+        if options.get('template') is None:
+            lines.append('Đặt toàn bộ chữ trong mỗi tab thành màu đen.')
+        if delete_from:
+            lines.append(f'XÓA cột từ {delete_from} trở đi, gồm cả dữ liệu và công thức.')
+        if hide_from:
+            lines.append(f'Ẩn các cột còn lại từ {hide_from} trở đi.')
+        if options.get('trim'):
+            lines.append('Cắt hàng đuôi trống.')
+        return '\n' + '\n'.join(lines)
 
     def start_manage(self,preview):
         if self.busy or not self.editable or not self.sid: return
@@ -728,9 +774,7 @@ class App(ProjectUI, tk.Tk):
                 if old.get('pending'): raise ValueError('Checkpoint có ghi chưa xác nhận. Kiểm tra Google Sheets và lưu trữ file checkpoint thủ công trước khi chạy lượt mới: '+str(path))
                 if old['index']<len(old['ids']) and not messagebox.askyesno('Lượt chưa hoàn tất','Bỏ tiến độ cũ và tạo lượt mới?'): return
             if not preview:
-                note=''
-                if job['mode']=='form': note='\nGhi lại 3 dòng tiêu đề, STT, khoảng số tờ và định dạng. '+('XÓA CỘT H TRỞ ĐI! ' if job['options']['delete_cols'] else 'Giữ H+. ')+('Cắt hàng đuôi trống. ' if job['options']['trim'] else '')
-                if job['mode']=='fill': note='\nGHI ĐÈ cả giá trị và công thức: '+job['options']['cell']+' trở xuống.'
+                note = self.manage_confirmation(job)
                 if not messagebox.askyesno('Xác nhận',f'{self.mode.get()} — {len(job["ids"])} tab\nTrang tính: {self.sid}{note}\nNên sao lưu trước. Tiếp tục?'): return
             self.run_manage(job,preview)
         except Exception as e: messagebox.showerror('Quản lý tab',str(e))
@@ -745,7 +789,8 @@ class App(ProjectUI, tk.Tk):
         try:
             job=self.saved_job()
             if job['index']>=len(job['ids']): raise ValueError('Lượt đã hoàn tất.')
-            if messagebox.askyesno('Tiếp tục',f'Tiếp tục {job["mode"]}: {job["index"]}/{len(job["ids"])} tab?'): self.run_manage(job,False)
+            note = self.manage_confirmation(job)
+            if messagebox.askyesno('Tiếp tục',f'Tiếp tục {job["mode"]}: {job["index"]}/{len(job["ids"])} tab?{note}'): self.run_manage(job,False)
         except Exception as e: messagebox.showerror('Tiếp tục',str(e))
 
     def retry_manage(self):
@@ -755,7 +800,8 @@ class App(ProjectUI, tk.Tk):
             ids=[int(i) for i,r in job['results'].items() if r['status']=='LỖI']
             if not ids: raise ValueError('Không có tab lỗi cần chạy lại.')
             job.update(ids=ids,index=0,results={},pending=[])
-            if messagebox.askyesno('Chạy lại',f'Chạy lại {len(ids)} tab lỗi?'): self.run_manage(job,False)
+            note = self.manage_confirmation(job)
+            if messagebox.askyesno('Chạy lại',f'Chạy lại {len(ids)} tab lỗi?{note}'): self.run_manage(job,False)
         except Exception as e: messagebox.showerror('Chạy lại',str(e))
 
     def export_manage_report(self):
@@ -848,6 +894,8 @@ class App(ProjectUI, tk.Tk):
     def save_config(self):
         config = dict(link=self.link.get(), folder=self.folder.get(), credentials=self.credentials.get(),
                       recursive=self.recursive.get(), all_tabs=self.all_tabs.get(), ui_zoom=self.zoom.get(),
+                      form_delete_from=self.form_delete_from.get().strip().upper(),
+                      form_hide_from=self.form_hide_from.get().strip().upper(),
                       project=self.project.root.name if self.project else None, logged_out=self.logged_out)
         self.save_project_prefs()
         if config != self.saved_config:
@@ -1276,6 +1324,15 @@ class App(ProjectUI, tk.Tk):
                        else 'Bấm Google Sheets… để nhập link và kết nối.')
             self.empty_remote.configure(text=message)
             self.empty_remote.place(relx=0.5, rely=0.56, anchor='center')
+
+    def copy_selected_sheet_names(self, _event):
+        tree = self.remote_tree
+        selected = set(tree.selection())
+        titles = [str(tree.set(iid, 'name')) for iid in tree.get_children() if iid in selected]
+        if titles:
+            self.clipboard_clear()
+            self.clipboard_append(f'{", ".join(titles)}\nTổng: {len(titles)} file')
+        return 'break'
 
     def show_sheet_names(self):
         if self.busy or not self.service:

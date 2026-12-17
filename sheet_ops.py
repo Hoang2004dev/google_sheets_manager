@@ -6,9 +6,12 @@ from dataclasses import dataclass, field
 from core import natural
 
 WIDTHS = (55, 140, 115, 470, 120, 95, 105)
+DEFAULT_FORM_DELETE_FROM = 'K'
+DEFAULT_FORM_HIDE_FROM = 'H'
 FONT_SIZE = 15
 HEADERS = ('STT', 'Số, ký hiệu văn bản', 'Ngày tháng văn bản', 'Tên loại và trích yếu nội dung văn bản', 'Tác giả văn bản', 'Tờ số/ Trang số', 'Ghi chú')
 REPORT = 'CHINH_FORM_IN_BAO_CAO'
+BLACK = {'red': 0, 'green': 0, 'blue': 0}
 RED = {'red': 1, 'green': 0, 'blue': 0}
 PURPLE = {'red': .502, 'green': 0, 'blue': .502}
 YELLOW = {'red': 1, 'green': 1, 'blue': 0}
@@ -45,15 +48,37 @@ def row_has(row, start=0, stop=None):
     return any(has(x) for x in row[start:stop])
 
 
+def column_index(letters):
+    number = 0
+    for letter in letters:
+        number = number * 26 + ord(letter) - ord('A') + 1
+    return number - 1
+
+
 def parse_cell(text):
     m = re.fullmatch(r'\$?([A-Z]{1,3})\$?([1-9]\d*)', text.strip().upper())
     if not m:
         raise ValueError('Nhập ô hợp lệ, ví dụ E5')
-    c = 0
-    for ch in m[1]: c = c*26 + ord(ch)-64
     r = int(m[2])
-    if c > 18278 or r > 10000000: raise ValueError('Ô ngoài giới hạn')
-    return r-1, c-1
+    if r > 10000000: raise ValueError('Ô ngoài giới hạn')
+    return r-1, column_index(m[1])
+
+
+def form_columns(options):
+    # Checkpoints created before the column settings stored only the delete checkbox.
+    if 'delete_cols' in options:
+        default_delete, default_hide = ('H' if options['delete_cols'] else ''), ''
+    else:
+        default_delete, default_hide = DEFAULT_FORM_DELETE_FROM, DEFAULT_FORM_HIDE_FROM
+    delete_from = options.get('delete_from', default_delete)
+    hide_from = options.get('hide_from', default_hide)
+    columns = []
+    for label, value in (('Xóa cột', delete_from), ('Ẩn cột', hide_from)):
+        column = value.strip().upper()
+        if column and (not re.fullmatch(r'[A-Z]{1,3}', column) or column_index(column) < len(WIDTHS)):
+            raise ValueError(f'{label} cần mốc từ H đến ZZZ hoặc để trống.')
+        columns.append(column)
+    return tuple(columns)
 
 
 def folio(v):
@@ -129,7 +154,54 @@ class Plan:
     status: str = 'OK'
 
 
-def plan_form(p, raw, shown, options, template=None):
+def black_text_override(text_format):
+    style = text_format.get('foregroundColorStyle')
+    rgb = style.get('rgbColor') if style is not None else text_format.get('foregroundColor')
+    if rgb is not None and all(rgb.get(channel, 0) == 0 for channel in BLACK) and rgb.get('alpha', 1) == 1:
+        return text_format
+    if style is None and rgb is None and 'link' not in text_format:
+        return text_format
+    updated = {**text_format, 'foregroundColorStyle': {'rgbColor': BLACK}}
+    updated.pop('foregroundColor', None)
+    return updated
+
+
+def black_text_overrides(sheet_id, styles):
+    requests = []
+    for index, rule in enumerate(styles.get('conditionalFormats', [])):
+        current = rule.get('booleanRule', {}).get('format', {}).get('textFormat', {})
+        updated = black_text_override(current)
+        if updated != current:
+            replacement = deepcopy(rule)
+            replacement['booleanRule']['format']['textFormat'] = updated
+            requests.append({'updateConditionalFormatRule': {'index': index, 'rule': replacement}})
+
+    for grid in styles.get('data', []):
+        column_start = grid.get('startColumn', 0)
+        columns = {}
+        for row, row_data in enumerate(grid.get('rowData', []), grid.get('startRow', 0)):
+            for column, value in enumerate(row_data.get('values', []), column_start):
+                runs = value.get('textFormatRuns', [])
+                if not runs:
+                    continue
+                updated = [{**run, 'format': black_text_override(run['format'])} if 'format' in run else run
+                           for run in runs]
+                if updated == runs:
+                    continue
+                groups = columns.setdefault(column, [])
+                if not groups or groups[-1][0] + len(groups[-1][1]) != row:
+                    groups.append((row, []))
+                groups[-1][1].append({'values': [{'textFormatRuns': updated}]})
+        for column, groups in columns.items():
+            for row, rows in groups:
+                requests.append({'updateCells': {
+                    'start': {'sheetId': sheet_id, 'rowIndex': row, 'columnIndex': column},
+                    'rows': rows, 'fields': 'textFormatRuns',
+                }})
+    return requests
+
+
+def plan_form(p, raw, shown, options, template=None, text_styles=None):
     i,name=p['sheetId'],p['title']; g=p['gridProperties']; mr,mc=g['rowCount'],g['columnCount']
     def skip(msg): return Plan(i,name,msg,[], 'BỎ QUA')
     if mc<7: return skip('Không đủ 7 cột')
@@ -138,26 +210,41 @@ def plan_form(p, raw, shown, options, template=None):
     except ValueError as e: return skip(str(e))
     remove=max(0,h-3); insert=max(0,3-h)
     if remove and any(row_has(r) for r in raw[:remove]): return skip('Hàng đầu cần xóa có dữ liệu; không tự xóa')
-    if any(row_has(r,7) for r in raw[:remove]) and not options.get('delete_cols'): return skip('Phần đầu có dữ liệu H+; cần chỉnh tay')
     # Only remove genuinely empty tail. Never truncate at an internal blank gap.
     last=max((j+1 for j,r in enumerate(raw) if row_has(r)),default=h+1)
     last=max(h+1,last)
     cut=last if options.get('trim') and mr-last>=3 else mr
-    delete_cols=options.get('delete_cols',False) and mc>7
+    delete_from, hide_from = form_columns(options)
+    final_cols = min(mc, column_index(delete_from)) if delete_from else mc
+    hide_start = min(final_cols, column_index(hide_from)) if hide_from else final_cols
     req=[unfreeze(i)]
     for m in p.get('merges',[]):
         r0,r1,c0,c1=(m.get(k,0) for k in ('startRowIndex','endRowIndex','startColumnIndex','endColumnIndex'))
-        if (r0<cut<r1 or (delete_cols and c0<7<c1) or r0<remove<r1): return skip('Ô gộp giao ranh giới xóa; chỉnh tay')
-        if intersects(m,0,h+1,0,7):
-            if r1>h+1 or c1>7: return skip('Ô gộp tiêu đề vượt vùng A:G; chỉnh tay')
-            req.append({'unmergeCells':{'range':rng(i,r0,r1,c0,c1)}})
+        touches_title = intersects(m, remove, h, 0, 7)
+        touches_labels = intersects(m, h, h+1, 0, 7)
+        if touches_title or (touches_labels and r1 == h+1):
+            # Unmerge the full range before deleting columns or moving rows.
+            req.append({'unmergeCells': {'range': rng(i,r0,r1,c0,c1)}})
+            continue
+        if r0<cut<r1 or (final_cols<mc and c0<final_cols<c1) or r0<remove<r1:
+            return skip('Ô gộp giao ranh giới xóa; chỉnh tay')
+        if touches_labels:
+            return skip('Ô gộp hàng nhãn kéo xuống vùng dữ liệu; chỉnh tay')
+    if not template and text_styles:
+        # Update text runs and rule ranges while their original coordinates are still valid.
+        req.extend(black_text_overrides(i, text_styles))
     if cut<mr: req.append(dim(i,'ROWS',cut,mr))
     if remove: req.append(dim(i,'ROWS',0,remove))
     # Insertion at row 0 with inheritFromBefore=False is valid; append if grid too short.
     for _ in range(insert): req.append({'insertDimension':{'range':dict(sheetId=i,dimension='ROWS',startIndex=0,endIndex=1),'inheritFromBefore':False}})
-    if delete_cols: req.append(dim(i,'COLUMNS',7,mc))
+    if final_cols < mc:
+        req.append(dim(i, 'COLUMNS', final_cols, mc))
+    if hide_start < final_cols:
+        req.append({'updateDimensionProperties': {
+            'range': dict(sheetId=i, dimension='COLUMNS', startIndex=hide_start, endIndex=final_cols),
+            'properties': {'hiddenByUser': True}, 'fields': 'hiddenByUser',
+        }})
     end=4+max(0,last-h-1)
-    final_cols=7 if delete_cols else mc
     top=rng(i,0,3,0,7)
     req.append({'repeatCell':{'range':top,'cell':{},'fields':'userEnteredValue'}})
     active=[j for j in range(h+1,last) if row_has(raw[j] if j<len(raw) else [],1,final_cols)]
@@ -173,11 +260,15 @@ def plan_form(p, raw, shown, options, template=None):
         for c in range(7):
             req.append(style(rng(i,3,4,c,c+1),template['formats'][3][c]))
             if end>4: req.append(style(rng(i,4,end,c,c+1),template['formats'][4][c]))
-    format_end=7
-    req.append(fmt(rng(i,0,end,0,format_end),{'textFormat':{'fontFamily':'Times New Roman','fontSize':15},'horizontalAlignment':'CENTER','verticalAlignment':'MIDDLE','wrapStrategy':'WRAP'},['textFormat.fontFamily','textFormat.fontSize','horizontalAlignment','verticalAlignment','wrapStrategy']))
-    # Apply font to retained H+ data as well, without changing other formatting.
+    text_format = {'fontFamily': 'Times New Roman', 'fontSize': FONT_SIZE}
+    font_fields = ['textFormat.fontFamily', 'textFormat.fontSize']
+    req.append(fmt(rng(i,0,end,0,7), {
+        'textFormat': text_format,
+        'horizontalAlignment': 'CENTER', 'verticalAlignment': 'MIDDLE', 'wrapStrategy': 'WRAP',
+    }, [*font_fields, 'horizontalAlignment', 'verticalAlignment', 'wrapStrategy']))
     used_cols=min(final_cols,max([7]+[len(r) for r in raw]))
-    if used_cols>7: req.append(fmt(rng(i,0,end,7,used_cols),{'textFormat':{'fontFamily':'Times New Roman','fontSize':15}},['textFormat.fontFamily','textFormat.fontSize']))
+    if used_cols > 7:
+        req.append(fmt(rng(i,0,end,7,used_cols), {'textFormat': text_format}, font_fields))
     if not template:
         req.append(fmt(rng(i,0,4,0,7),{'textFormat':{'bold':True}},['textFormat.bold']))
         if end>4: req.append(fmt(rng(i,4,end,0,7),{'textFormat':{'bold':False}},['textFormat.bold']))
@@ -203,8 +294,14 @@ def plan_form(p, raw, shown, options, template=None):
         stt+=1; dest=4+j-h-1
         if not str(cell(raw,j,0)).startswith('=') and str(cell(shown,j,0)).strip()!=str(stt): req.append(val(rng(i,dest,dest+1,0,1),stt)); changed+=1
     if reverse: req.append(color_tab(i,RED))
+    if not template:
+        black = {'foregroundColor': BLACK, 'foregroundColorStyle': {'rgbColor': BLACK}}
+        req.append(fmt({'sheetId': i}, {'textFormat': black},
+                       ['textFormat.foregroundColor', 'textFormat.foregroundColorStyle']))
     req.append({'autoResizeDimensions':{'dimensions':dict(sheetId=i,dimension='ROWS',startIndex=3,endIndex=end)}})
-    return Plan(i,name,f'Tiêu đề hàng {h+1} ({score}/7); STT {changed}; F tính {filled}; F đảo {reverse}; năm {yr or "?"}; xóa đầu {remove}, đuôi {mr-cut}, cột {mc-7 if delete_cols else 0}',req)
+    deleted = f'{mc - final_cols} cột từ {delete_from}' if final_cols < mc else '0 cột'
+    hidden = f'{final_cols - hide_start} cột từ {hide_from}' if hide_start < final_cols else '0 cột'
+    return Plan(i,name,f'Tiêu đề hàng {h+1} ({score}/7); STT {changed}; F tính {filled}; F đảo {reverse}; năm {yr or "?"}; xóa đầu {remove}, đuôi {mr-cut}; xóa {deleted}; ẩn {hidden}',req)
 
 
 def plan_fill(p, raw, options):
@@ -212,6 +309,47 @@ def plan_fill(p, raw, options):
     if c>=p['gridProperties']['columnCount'] or r>=last: return Plan(i,name,'Vùng đích không tồn tại / không có dữ liệu',[], 'BỎ QUA')
     if any(intersects(m,r,last,c,c+1) for m in p.get('merges',[])): return Plan(i,name,'Vùng đích giao ô gộp',[], 'BỎ QUA')
     return Plan(i,name,f'{options["cell"]}: {last-r} ô', [val(rng(i,r,last,c,c+1),options['text'])])
+
+
+def plan_clear_column(p, grid, options):
+    sheet_id, name = p['sheetId'], p['title']
+    address = options['cell']
+    first_row, column = parse_cell(address)
+    size = p['gridProperties']
+    if column >= size['columnCount'] or first_row >= size['rowCount']:
+        return Plan(sheet_id, name, f'Ô bắt đầu {address} nằm ngoài tab', [], 'BỎ QUA')
+
+    rows = grid.get('rowData', [])
+    if rows and (grid.get('startRow', 0), grid.get('startColumn', 0)) != (first_row, column):
+        raise ValueError('API trả sai vùng cột cần xóa')
+
+    keep_khuyet = options.get('keep_khuyet', False)
+    ranges = []
+    cleared = kept = 0
+    for row, data in enumerate(rows, start=first_row):
+        cells = data.get('values', [])
+        entered = cells[0].get('userEnteredValue') if cells else None
+        if not entered:
+            continue
+        if keep_khuyet:
+            text = cells[0].get('effectiveValue', entered).get('stringValue', '')
+            if re.match(r'khuyết\b', unicodedata.normalize('NFC', text.lstrip()).casefold()):
+                kept += 1
+                continue
+        cleared += 1
+        if ranges and ranges[-1][1] == row:
+            ranges[-1][1] = row + 1
+        else:
+            ranges.append([row, row + 1])
+
+    requests = [
+        {'updateCells': {'range': rng(sheet_id, start, end, column, column + 1), 'fields': 'userEnteredValue'}}
+        for start, end in ranges
+    ]
+    detail = f'Từ {address} trở xuống, xóa {cleared} ô'
+    if keep_khuyet:
+        detail += f', giữ {kept} ô bắt đầu bằng “khuyết”'
+    return Plan(sheet_id, name, detail, requests)
 
 
 def plan_scan(p, raw, shown):

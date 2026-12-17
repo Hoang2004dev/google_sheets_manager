@@ -4,7 +4,8 @@ import time
 from pathlib import Path
 from datetime import datetime
 from platform_support import private_write
-from sheet_ops import (Plan, plan_form, plan_scan, plan_fill, header_match, row_has, unfreeze, sort_requests, REPORT)
+from sheet_ops import (Plan, REPORT, header_match, parse_cell, plan_clear_column, plan_fill, plan_form,
+                       plan_scan, row_has, sort_requests, unfreeze)
 
 
 def status(exc): return getattr(getattr(exc,'resp',None),'status',None)
@@ -61,6 +62,44 @@ class SheetRunner:
         if len(data)!=len(tabs): raise RuntimeError('API trả sai số vùng; dừng để tránh nhầm sheet')
         return {p['sheetId']:v.get('values',[]) for p,v in zip(tabs,data)}
 
+    def column_data(self, tabs, address, keep_khuyet):
+        if not tabs:
+            return {}
+        address = address.strip().upper().replace('$', '')
+        column = address.rstrip('0123456789')
+        ranges = [f'{self.quote(p)}!{address}:{column}' for p in tabs]
+        fields = 'userEnteredValue,effectiveValue' if keep_khuyet else 'userEnteredValue'
+        response = self.read(self.api.get(
+            spreadsheetId=self.sid, ranges=ranges,
+            fields=f'sheets(properties(sheetId),data(startRow,startColumn,rowData(values({fields}))))',
+        ))
+        grids = {s['properties']['sheetId']: (s.get('data') or [{}])[0] for s in response.get('sheets', [])}
+        if grids.keys() != {p['sheetId'] for p in tabs}:
+            raise RuntimeError('API trả sai danh sách tab khi đọc cột cần xóa')
+        return grids
+
+    def form_text_styles(self, tabs, raw):
+        from openpyxl.utils.cell import get_column_letter
+
+        ranges = {}
+        for tab in tabs:
+            sheet_id = tab['sheetId']
+            rows = raw[sheet_id]
+            width = max(map(len, rows), default=0)
+            if width:
+                ranges[sheet_id] = f'{self.quote(tab)}!A1:{get_column_letter(width)}{len(rows)}'
+        if not ranges:
+            return {}
+        response = self.read(self.api.get(
+            spreadsheetId=self.sid, ranges=list(ranges.values()),
+            fields=('sheets(properties(sheetId),conditionalFormats,'
+                    'data(startRow,startColumn,rowData(values(textFormatRuns))))'),
+        ))
+        styles = {s['properties']['sheetId']: s for s in response.get('sheets', [])}
+        if styles.keys() != ranges.keys():
+            raise RuntimeError('API trả sai danh sách tab khi đọc màu chữ')
+        return styles
+
     def template(self,p):
         if p.get('sheetType','GRID')!='GRID' or p['gridProperties']['columnCount']<7: raise ValueError('Sheet mẫu không hợp lệ')
         i=p['sheetId']; shown=self.values([p],'FORMATTED_VALUE')[i]; h,_=header_match(shown)
@@ -91,6 +130,7 @@ class SheetRunner:
         mode=job['mode']; opt=job['options']; ids=job['ids']; total=len(ids)
         try:
             meta=self.meta()
+            clear_start = parse_cell(opt['cell']) if mode == 'clear' else None
             template=self.template(meta[opt['template']]) if mode=='form' and opt.get('template') is not None else None
             if mode=='sort':
                 req,names=sort_requests(list(meta.values()),opt.get('descending',False),opt.get('records_only',True),ids)
@@ -132,13 +172,21 @@ class SheetRunner:
                 tabs=[meta[i] for i in chunk if i in meta and meta[i].get('sheetType','GRID')=='GRID' and meta[i]['title']!=REPORT]
                 raw=self.values(tabs,'FORMULA') if mode in ('form','fill','scan') else {}
                 shown=self.values(tabs,'FORMATTED_VALUE') if mode in ('form','scan') else {}
+                form_styles = self.form_text_styles(tabs, raw) if mode == 'form' and template is None else {}
+                if clear_start is not None:
+                    row, column = clear_start
+                    targets = [p for p in tabs if row < p['gridProperties']['rowCount']
+                               and column < p['gridProperties']['columnCount']]
+                    clear_data = self.column_data(targets, opt['cell'], opt.get('keep_khuyet', False))
                 plans=[]; count=0; size=0
                 for i in chunk:
                     p=meta.get(i); name=p['title'] if p else str(i)
                     try:
                         if p not in tabs: plan=Plan(i,name,'Tab mất/không phải lưới/báo cáo',[],'BỎ QUA')
-                        elif mode=='form': plan=plan_form(p,raw[i],shown[i],opt,template)
+                        elif mode=='form':
+                            plan = plan_form(p, raw[i], shown[i], opt, template, text_styles=form_styles.get(i))
                         elif mode=='fill': plan=plan_fill(p,raw[i],opt)
+                        elif mode=='clear': plan=plan_clear_column(p,clear_data.get(i, {}),opt)
                         elif mode=='scan': plan=plan_scan(p,raw[i],shown[i])
                         elif mode=='unfreeze': plan=Plan(i,name,'Bỏ cố định hàng/cột',[unfreeze(i)])
                         else: raise ValueError('Chế độ không hợp lệ')

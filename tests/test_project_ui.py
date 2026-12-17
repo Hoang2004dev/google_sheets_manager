@@ -102,6 +102,73 @@ def test_workspace_switches_panes_without_losing_selection_or_sash(tmp_path):
             app.destroy()
 
 
+def test_form_column_settings_apply_to_jobs_and_persist(tmp_path):
+    with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
+                        TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
+        try:
+            app = mod.App()
+        except tk.TclError as exc:
+            pytest.skip(str(exc))
+        try:
+            app.apply_access('project', ('Dự án', {'1-1': {'sheetId': 5, 'title': '1-1'}}, True, 'OK'))
+            job = app.new_job()
+            assert (job['options']['delete_from'], job['options']['hide_from']) == ('K', 'H')
+            assert 'XÓA cột từ K' in app.manage_confirmation(job)
+            assert 'Ẩn các cột còn lại từ H' in app.manage_confirmation(job)
+            app.form_delete_from.set(' aa ')
+            app.form_hide_from.set('')
+            job = app.new_job()
+            assert (job['options']['delete_from'], job['options']['hide_from']) == ('AA', '')
+            app.save_config()
+        finally:
+            app.destroy()
+
+        restored = mod.App()
+        try:
+            assert restored.form_delete_from.get() == 'AA'
+            assert restored.form_hide_from.get() == ''
+        finally:
+            restored.destroy()
+
+
+def test_clear_column_job_uses_start_cell_and_checkbox(tmp_path):
+    from tkinter import ttk
+
+    with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
+                        TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
+        try:
+            app = mod.App()
+        except tk.TclError as exc:
+            pytest.skip(str(exc))
+        try:
+            app.apply_access('project', ('Dự án', {'1-1': {'sheetId': 5, 'title': '1-1'}}, True, 'OK'))
+            app.update()
+            app.manage_toggle.invoke()
+            app.mode.set('Xóa nội dung cột')
+            app.update()
+            job = app.new_job()
+            assert job['mode'] == 'clear'
+            assert job['options']['cell'] == 'G5'
+            assert not job['options']['keep_khuyet']
+
+            panel = next(frame for frame, modes in app.manage_options if 'Xóa nội dung cột' in modes)
+            assert panel.winfo_ismapped()
+            entry = next(widget for widget in panel.winfo_children() if isinstance(widget, ttk.Entry))
+            button = next(widget for widget in panel.winfo_children() if isinstance(widget, ttk.Checkbutton))
+            entry.delete(0, 'end')
+            entry.insert(0, '$aa$9')
+            button.invoke()
+            with patch.object(app, 'run_manage') as run, patch.object(mod.messagebox, 'askyesno', return_value=True) as confirm:
+                app.start_manage(preview=False)
+                job, preview = run.call_args.args
+                assert not preview
+                assert job['options']['cell'] == 'AA9' and job['options']['keep_khuyet']
+                assert 'từ AA9 trở xuống' in confirm.call_args.args[1]
+                assert 'Giữ các ô bắt đầu bằng “khuyết”' in confirm.call_args.args[1]
+        finally:
+            app.destroy()
+
+
 def test_connection_dialog_applies_link_on_connect(tmp_path):
     from tkinter import ttk
 
@@ -174,6 +241,43 @@ def test_sync_keeps_tables_on_identical_response_and_updates_on_rename(tmp_path)
                     assert app.entries[0].status == 'Chưa có'
                     assert app.remote_tree.selection() == ('5',)
                     assert app.remote_tree.set('5', 'name') == '1-2'
+        finally:
+            app.destroy()
+
+
+def test_ctrl_c_copies_selected_sheet_names_in_table_order(tmp_path):
+    with patch.multiple(mod, DATA=tmp_path, CONFIG=tmp_path/'config.json',
+                        TOKEN=tmp_path/'token.json', LOG=tmp_path/'activity.log'):
+        try:
+            app = mod.App()
+        except tk.TclError as exc:
+            pytest.skip(str(exc))
+        try:
+            tabs = {
+                '1-3': {'sheetId': 30, 'title': '1-3', 'index': 2},
+                '1-1': {'sheetId': 10, 'title': '1-1', 'index': 0},
+                '1-2': {'sheetId': 20, 'title': '1-2', 'index': 1},
+            }
+            app.apply_access('project', ('Dự án', tabs, False, 'Chỉ xem'))
+            app.update()
+            tree = app.remote_tree
+            tree.focus_force()
+            app.update()
+            with patch.object(app, 'clipboard_clear') as clear, patch.object(app, 'clipboard_append') as copy:
+                tree.event_generate('<Control-c>')
+                clear.assert_not_called()
+                copy.assert_not_called()
+
+                tree.selection_set('30')
+                tree.event_generate('<Control-c>')
+                clear.assert_called_once_with()
+                copy.assert_called_once_with('1-3\nTổng: 1 file')
+
+                tree.selection_set('30', '10')
+                tree.event_generate('<Control-c>')
+                assert clear.call_count == 2
+                assert copy.call_count == 2
+                copy.assert_called_with('1-1, 1-3\nTổng: 2 file')
         finally:
             app.destroy()
 
